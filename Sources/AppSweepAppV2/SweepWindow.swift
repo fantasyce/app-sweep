@@ -30,6 +30,7 @@ struct SweepWindow: View {
         case .uninstall: Color(red: 0.28, green: 0.48, blue: 0.68)
         case .protection: Color(red: 0.12, green: 0.54, blue: 0.42)
         case .recovery: Color(red: 0.42, green: 0.48, blue: 0.58)
+        case .preferences: Color(red: 0.36, green: 0.46, blue: 0.58)
         }
     }
 
@@ -64,7 +65,7 @@ struct SweepWindow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         Text("App Sweep").font(SketchFont.body(15.5, weight: .semibold)).foregroundColor(palette.ink)
-                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.0"))
+                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.1"))
                             .font(SketchFont.mono(10))
                             .foregroundColor(palette.secondary)
                     }
@@ -84,27 +85,7 @@ struct SweepWindow: View {
                 Spacer()
                 Rectangle().fill(palette.line.opacity(0.75)).frame(height: 1).padding(.vertical, 4).padding(.horizontal, 6)
                 workspaceButton(.recovery)
-                SketchMenu(title: "偏好设置", symbol: .settings, items:
-                    [
-                        SketchMenuItem(id: "disp-direct", title: "缓存清理：直接删除（推荐）", selected: store.tierADisposition == .directDelete) { store.tierADisposition = .directDelete },
-                        SketchMenuItem(id: "disp-trash", title: "缓存清理：移至系统废纸篓", selected: store.tierADisposition == .moveToTrash) { store.tierADisposition = .moveToTrash },
-                        SketchMenuItem(id: "disp-recovery", title: "缓存清理：移入恢复区（可撤销）", selected: store.tierADisposition == .isolatedRecovery) { store.tierADisposition = .isolatedRecovery },
-                        SketchMenuItem(id: "mb-clean", title: "状态栏：仅显示图标（极简）", selected: menuBarMetrics.isEmpty) { menuBarMetrics = MenuBarPreferences.clearAll() },
-                        SketchMenuItem(id: "mb-disk", title: "状态栏指标：空闲磁盘空间", selected: menuBarMetrics.contains(.diskFree)) { menuBarMetrics = MenuBarPreferences.toggle(.diskFree) },
-                        SketchMenuItem(id: "mb-mem", title: "状态栏指标：内存占用百分比", selected: menuBarMetrics.contains(.memoryPercent)) { menuBarMetrics = MenuBarPreferences.toggle(.memoryPercent) },
-                        SketchMenuItem(id: "mb-cpu", title: "状态栏指标：CPU 负载百分比", selected: menuBarMetrics.contains(.cpuPercent)) { menuBarMetrics = MenuBarPreferences.toggle(.cpuPercent) },
-                        SketchMenuItem(id: "mb-net", title: "状态栏指标：实时网络速率", selected: menuBarMetrics.contains(.networkSpeed)) { menuBarMetrics = MenuBarPreferences.toggle(.networkSpeed) },
-                        SketchMenuItem(id: "sentinel", title: "废纸篓卸载残留监听", selected: store.trashSentinelEnabled) { store.trashSentinelEnabled.toggle() },
-                        SketchMenuItem(id: "ignores", title: "保留列表…") { store.loadIgnores(); showIgnores = true },
-                        SketchMenuItem(id: "access", title: "磁盘权限与系统服务…") { showAccess = true },
-                        SketchMenuItem(id: "appearance-light", title: "浅色外观", selected: appearance == "light") { appearance = "light" },
-                        SketchMenuItem(id: "appearance-dark", title: "深色外观", selected: appearance == "dark") { appearance = "dark" },
-                        SketchMenuItem(id: "appearance-system", title: "外观跟随系统", selected: appearance == "system") { appearance = "system" },
-                        SketchMenuItem(id: "quit-app", title: "退出 App Sweep (⌘Q)") { NSApp.terminate(nil) }
-                    ]
-                )
-                .padding(.top, 2)
-                .disabled(store.busy)
+                workspaceButton(.preferences)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 14)
@@ -186,6 +167,14 @@ struct SweepWindow: View {
                         .offset(y: store.workspace == .recovery ? 0 : 8)
                         .disabled(store.workspace != .recovery)
                         .allowsHitTesting(store.workspace == .recovery).accessibilityHidden(store.workspace != .recovery)
+                    if store.workspace == .preferences {
+                        PreferencesView {
+                            store.loadIgnores()
+                            showIgnores = true
+                        }
+                        .environmentObject(store)
+                        .transition(.opacity.combined(with: .offset(y: 8)))
+                    }
                 }
                 .animation(.spring(response: 0.32, dampingFraction: 0.86), value: store.workspace)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -276,6 +265,7 @@ struct SweepWindow: View {
         case .uninstall: .applications
         case .protection: .protection
         case .recovery: .recovery
+        case .preferences: .settings
         }
     }
     @ViewBuilder private var operationStatus: some View {

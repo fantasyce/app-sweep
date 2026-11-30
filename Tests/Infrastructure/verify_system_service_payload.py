@@ -68,7 +68,7 @@ def verify_package(output, package, app, payload):
         run('/usr/sbin/pkgutil', '--expand-full', str(package), str(expanded))
         require(set(p.name for p in expanded.iterdir()) == {'PackageInfo', 'Scripts'}, 'Installer may contain only scripts, with no automatic filesystem payload')
         info = ET.parse(expanded / 'PackageInfo').getroot()
-        require(info.tag == 'pkg-info' and info.get('identifier') == 'org.appsweep.system-service.installer' and info.get('version') == '3.2.0', 'Installer identifier/version mismatch')
+        require(info.tag == 'pkg-info' and info.get('identifier') == 'org.appsweep.system-service.installer' and info.get('version') == '3.2.1', 'Installer identifier/version mismatch')
         require(info.get('auth') == 'root' and info.get('install-location') == '/' and info.get('relocatable') == 'false', 'Installer authentication or target mismatch')
         scripts = info.find('scripts')
         require(scripts is not None and len(scripts) == 1 and scripts[0].tag == 'postinstall' and scripts[0].get('file') == './postinstall', 'Installer has unexpected executable hooks')
@@ -80,7 +80,7 @@ def main():
     require(os.environ.get('APP_SWEEP_BUILD_HOST') == 'local' or run('/usr/sbin/sysctl', '-n', 'hw.model').startswith('VirtualMac'), 'Explicit local verification opt-in required')
     output = Path(sys.argv[1]).resolve(strict=True)
     require(str(output).startswith(str(Path(os.environ.get('APP_SWEEP_BUILD_ROOT', str(Path.home() / 'AppSweepAcceptance'))).resolve(strict=True)) + '/output/'), 'Candidate is outside the task build output')
-    package = output / 'App-Sweep-System-Service-3.2.0.pkg'
+    package = output / 'App-Sweep-System-Service-3.2.1.pkg'
     require(package.is_file() and not package.is_symlink(), 'Candidate is missing its authenticated system service package')
     require(0 < package.stat().st_size <= 64 * 1024 * 1024, 'Installer package exceeds its bounded capacity')
     app = output / 'App Sweep.app'

@@ -63,10 +63,13 @@ final class SweepDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
         let model = SweepStore()
         model.workspace = .smartCare
-        // Require one-time Full Disk Access onboarding whenever FDA is not currently granted
-        // (including after a fresh build/upgrade), preventing per-directory TCC popups.
-        model.preparationRequired = !model.hasFullDiskAccess
-            || UserDefaults.standard.bool(forKey: "accessSettingsRequested")
+        // Require one-time Full Disk Access onboarding only when FDA is not currently granted.
+        if model.hasFullDiskAccess {
+            UserDefaults.standard.set(false, forKey: "accessSettingsRequested")
+            model.preparationRequired = false
+        } else {
+            model.preparationRequired = true
+        }
         self.store = model
 
         let controller = MenuBarController(
@@ -191,7 +194,7 @@ final class SweepDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         appMenu.addItem(withTitle: "关于 App Sweep", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
 
-        let accessItem = NSMenuItem(title: "偏好设置与磁盘权限…", action: #selector(openAccessSettingsAction), keyEquivalent: ",")
+        let accessItem = NSMenuItem(title: "偏好设置…", action: #selector(openPreferencesAction), keyEquivalent: ",")
         accessItem.target = self
         appMenu.addItem(accessItem)
 
@@ -374,6 +377,10 @@ final class SweepDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         openMainWindow(workspace: store?.workspace ?? .smartCare)
     }
 
+    @objc private func openPreferencesAction() {
+        openMainWindow(workspace: .preferences)
+    }
+
     @objc private func openAccessSettingsAction() {
         openMainWindow(workspace: store?.workspace ?? .smartCare)
         NotificationCenter.default.post(name: SweepMenuNotification.openAccess, object: nil)
@@ -400,7 +407,7 @@ final class SweepDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         case .performance: store.refreshPerformance()
         case .uninstall: store.scanOrphanLeftovers()
         case .protection: store.scanProtection()
-        case .recovery: break
+        case .recovery, .preferences: break
         }
     }
 

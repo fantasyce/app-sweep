@@ -1,8 +1,11 @@
-# App Sweep 3.2.0
+# App Sweep 3.2.1
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.2.0
+## Highlights in v3.2.1
+
+- **Dedicated Preferences Page（独立偏好设置页面）**: Replaces the flat dropdown menu with a unified Nordic Studio card-based Preferences workspace (`⌘,`), organizing cleanup disposition, live multi-select menu-bar metrics, Full Disk Access status, ignore list, appearance, and Trash Sentinel into clean sections.
+- **Accurate Full Disk Access Readiness**: Treats user-level Full Disk Access as the sole readiness gate for everyday cleaning — eliminating false "restricted access" notices when the optional root system daemon is not installed, with zero boot auto-start.
 
 - **Menu-Bar-First Architecture**: Launches quietly into the macOS Menu Bar without popping open a main window or cluttering the Dock (`LSUIElement = true`). Clicking the status icon opens a compact live telemetry popover; closing the main window (`×` or `⌘W`) returns to Menu-Bar-only residency, while `⌘Q` exits completely.
 - **Minimal, Configurable Menu Bar**: Clean monochrome template icon by default (zero text clutter), with optional 1 or 2 user-selected live metrics (`Free Disk`, `Memory %`, `CPU %`, `Network Speed`) rendered in compact tabular digits.

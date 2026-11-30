@@ -14,6 +14,7 @@ final class SweepStore: ObservableObject {
         case uninstall = "应用管理"
         case protection = "隐私安全"
         case recovery = "恢复区"
+        case preferences = "偏好设置"
     }
     struct OptimizationSelection: Identifiable {
         let id = UUID()
@@ -243,6 +244,12 @@ final class SweepStore: ObservableObject {
             }
             guard let self else { return }
             self.hasFullDiskAccess = (userResult == .readable)
+            if self.hasFullDiskAccess {
+                UserDefaults.standard.set(false, forKey: "accessSettingsRequested")
+                if self.message.contains("受限访问") || self.message.contains("完全磁盘访问权限") {
+                    self.message = ""
+                }
+            }
             self.accessReadiness = AccessReadinessEvaluator.evaluate(.init(userSubject: subject, systemSubject: systemSubject, evidence: evidence), now: Date())
             self.checkingAccess = false
             self.updateTrashSentinelState()
@@ -252,7 +259,12 @@ final class SweepStore: ObservableObject {
         preparationRequired = false
         // An onboarding preference records navigation only, never permission.
         UserDefaults.standard.set(1, forKey: "accessPreparationVersion")
-        message = accessReadiness.state == .ready ? "" : "当前为受限访问；未确认的范围会保留。"
+        if hasFullDiskAccess {
+            UserDefaults.standard.set(false, forKey: "accessSettingsRequested")
+            message = ""
+        } else {
+            message = "尚未授予完全磁盘访问权限；受保护目录已跳过。"
+        }
     }
     var filteredApps: [ApplicationIdentity] {
         apps.filter { app in
@@ -288,6 +300,7 @@ final class SweepStore: ObservableObject {
         selected.removeAll(); plan = nil; includeUserData = false; message = ""; completionNotice = nil
         optimizationSelection = nil; optimizationInteractionID = nil
         if next == .recovery { loadRecovery() }
+        if next == .preferences { checkPreparation(); loadIgnores() }
         if next == .uninstall && apps.isEmpty { loadApps() }
     }
     func cancel() {

@@ -36,10 +36,10 @@ struct AppSweepCommand {
             print(try NativePreferenceExport.encodedDomain(args[1]))
         #endif
         case "--version", "version":
-            print("App Sweep 3.2.0")
+            print("App Sweep 3.2.1")
         case "help", "--help":
             print("""
-            App Sweep 3.2.0 — 原生 macOS 安全清理、空间分析与维护套件
+            App Sweep 3.2.1 — 原生 macOS 安全清理、空间分析与维护套件
 
             常用快捷命令（默认人类可读输出，追加 --json 可输出 JSON）：
               clean [--dry-run] [--yes] [--trash]        智能扫描并直接释放缓存、日志、通讯/开发与 AI 缓存

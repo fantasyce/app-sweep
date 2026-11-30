@@ -64,8 +64,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
 <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
-<key>CFBundleShortVersionString</key><string>3.2.0</string>
-<key>CFBundleVersion</key><string>67</string>
+<key>CFBundleShortVersionString</key><string>3.2.1</string>
+<key>CFBundleVersion</key><string>68</string>
 <key>LSUIElement</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
@@ -109,7 +109,7 @@ for arch in "${ARCHES[@]}"; do
   client_hashes+=("$(code_hash "$arch" "$APP/Contents/MacOS/app-sweep")")
   service_hashes+=("$(code_hash "$arch" "$APP/Contents/Library/HelperTools/AppSweepSystemService")")
 done
-build_tag="3.2.0-local-$(date -u +%Y%m%dT%H%M%SZ)"
+build_tag="3.2.1-local-$(date -u +%Y%m%dT%H%M%SZ)"
 /usr/bin/python3 - "$SERVICE/config.json" "$build_tag" "${#ARCHES[@]}" "${client_hashes[@]}" "${service_hashes[@]}" <<'PYTHON'
 import json, re, sys
 path, build, count, *hashes = sys.argv[1:]
@@ -134,10 +134,10 @@ cp "$APP/Contents/Library/HelperTools/AppSweepServiceInstaller" "$INSTALL_SCRIPT
 chmod 755 "$INSTALL_SCRIPTS/AppSweepServiceInstaller"
 cp "$SOURCE/script/system-service/postinstall" "$INSTALL_SCRIPTS/postinstall"
 chmod 755 "$INSTALL_SCRIPTS/postinstall"
-/usr/bin/pkgbuild --nopayload --scripts "$INSTALL_SCRIPTS" --identifier org.appsweep.system-service.installer --version 3.2.0 --install-location / "$OUTPUT/App-Sweep-System-Service-3.2.0.pkg"
+/usr/bin/pkgbuild --nopayload --scripts "$INSTALL_SCRIPTS" --identifier org.appsweep.system-service.installer --version 3.2.1 --install-location / "$OUTPUT/App-Sweep-System-Service-3.2.1.pkg"
 /usr/bin/python3 "$SOURCE/Tests/Infrastructure/verify_system_service_payload.py" "$OUTPUT" "${ARCHES[@]}"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$PAYLOAD" "$OUTPUT/System-Service-Payload.zip"
-/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUTPUT/App-Sweep-3.2.0.zip"
-/usr/bin/shasum -a 256 "$OUTPUT/App-Sweep-3.2.0.zip" "$OUTPUT/System-Service-Payload.zip" "$OUTPUT/App-Sweep-System-Service-3.2.0.pkg" > "$OUTPUT/SHA256.txt"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUTPUT/App-Sweep-3.2.1.zip"
+/usr/bin/shasum -a 256 "$OUTPUT/App-Sweep-3.2.1.zip" "$OUTPUT/System-Service-Payload.zip" "$OUTPUT/App-Sweep-System-Service-3.2.1.pkg" > "$OUTPUT/SHA256.txt"
 printf '%s\n' "$OUTPUT" > "$TASK/latest-output.txt"
 echo "构件已保存：${OUTPUT}；系统服务素材尚未安装，尚未启动产品。"
