@@ -1,0 +1,337 @@
+import Foundation
+import CFSafety
+#if os(macOS)
+import CoreServices
+import Darwin
+#endif
+
+public enum ApplicationInstallSource: String, Codable, Sendable {
+    case appStore = "App Store"
+    case homebrew = "Homebrew"
+    case standalone = "独立安装"
+}
+
+public struct EnrichedApplicationInfo: Identifiable, Sendable, Hashable, Codable {
+    public var id: String { path }
+    public let path: String
+    public let name: String
+    public let bundleIdentifier: String
+    public let version: String?
+    public let bytes: Int64
+    public let lastUsedAt: Date?
+    public let installSource: ApplicationInstallSource
+    public let signed: Bool
+    public let protectedReason: String?
+
+    public var isUnusedOver90Days: Bool {
+        guard let lastUsedAt else { return false }
+        return Date().timeIntervalSince(lastUsedAt) > 90 * 86400
+    }
+}
+
+public struct OrphanLeftoverItem: Identifiable, Sendable, Hashable, Codable {
+    public let id: UUID
+    public let path: String
+    public let locationTitle: String
+    public let bytes: Int64
+}
+
+public struct OrphanLeftoverGroup: Identifiable, Sendable, Hashable, Codable {
+    public var id: String { bundleIdentifier }
+    public let bundleIdentifier: String
+    public let displayName: String
+    public let items: [OrphanLeftoverItem]
+    public var totalBytes: Int64 { items.reduce(0) { $0 + $1.bytes } }
+}
+
+public struct AppResetResult: Sendable {
+    public let applicationPath: String
+    public let applicationName: String
+    public let clearedCount: Int
+    public let freedBytes: Int64
+    public let recoveryBatchID: UUID?
+    public let issue: String?
+}
+
+/// Powers Applications management enhancements (metadata enrichment, orphan leftovers, app reset):
+/// 1. Enriched app catalog (size, last-used date, install source, unused >90d filter)
+/// 2. Automatic Orphan Leftovers scanner (remnants of already-uninstalled apps)
+/// 3. Application Reset (clears app state/prefs/caches while keeping the .app bundle intact)
+public actor ApplicationManagementService {
+    private let policy: SafetyPolicy
+
+    public init(policy: SafetyPolicy = .current) {
+        self.policy = policy
+    }
+
+    public func enrichApplications(_ apps: [ApplicationIdentity]) async -> [EnrichedApplicationInfo] {
+        let homebrewApps = Self.homebrewCaskAppNames()
+        var results: [EnrichedApplicationInfo] = []
+        results.reserveCapacity(apps.count)
+
+        for app in apps where !app.path.isEmpty {
+            if Task.isCancelled { break }
+            let url = URL(fileURLWithPath: app.path)
+            var st = stat()
+            let dev: UInt64 = lstat(app.path, &st) == 0 ? UInt64(st.st_dev) : 0
+            let bytes = dev > 0 ? DiskTreeScanner.quickPhysicalSize(path: app.path, rootDevice: dev) : 0
+            let version = (try? AppInspector.metadata(app.path, component: false).0["CFBundleShortVersionString"] as? String)
+            let lastUsed = Self.lastUsedDate(for: app.path)
+            let source: ApplicationInstallSource = {
+                if FileManager.default.fileExists(atPath: app.path + "/Contents/_MASReceipt/receipt") { return .appStore }
+                if homebrewApps.contains(url.lastPathComponent.lowercased()) { return .homebrew }
+                return .standalone
+            }()
+            results.append(EnrichedApplicationInfo(
+                path: app.path,
+                name: app.name,
+                bundleIdentifier: app.bundleIdentifier,
+                version: version,
+                bytes: bytes,
+                lastUsedAt: lastUsed,
+                installSource: source,
+                signed: app.signed,
+                protectedReason: app.protectedReason
+            ))
+        }
+        return results.sorted { $0.bytes > $1.bytes }
+    }
+
+    /// Scans ~/Library for orphaned reverse-DNS app folders whose owner app is no longer installed.
+    public func scanOrphanLeftovers(installedApps: [ApplicationIdentity]? = nil) async throws -> [OrphanLeftoverGroup] {
+        let apps: [ApplicationIdentity]
+        if let installedApps {
+            apps = installedApps
+        } else {
+            apps = (try? AppInspector.inventory(home: policy.home)) ?? []
+        }
+
+        // Collect all installed bundle IDs + prefixes (including /System/Applications)
+        var knownIDs = Set(apps.map { $0.bundleIdentifier.lowercased() }.filter { !$0.isEmpty })
+        for sysDir in ["/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities"] {
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: sysDir) {
+                for name in names where name.hasSuffix(".app") {
+                    if let id = try? AppInspector.metadata(sysDir + "/" + name, component: false).0["CFBundleIdentifier"] as? String {
+                        knownIDs.insert(id.lowercased())
+                    }
+                }
+            }
+        }
+        // Also collect known app names (lowercased) to avoid false positives on vendor-named folders
+        let knownNames = Set(apps.map { $0.name.lowercased() })
+
+        // Always protect core OS, runtime, toolchain, and vendor-shared namespaces
+        let protectedPrefixes = [
+            "com.apple.", "org.appsweep.", "com.fantasyce.appsweep",
+            "group.com.apple.", "com.google.keystone", "com.microsoft.autoupdate",
+            "org.swift.", "com.openai.codex", "com.anthropic."
+        ]
+
+        let locations: [(relative: String, title: String, stripSuffix: String?)] = [
+            ("/Library/Application Support", "应用支持数据", nil),
+            ("/Library/Caches", "应用缓存", nil),
+            ("/Library/Preferences", "偏好设置", ".plist"),
+            ("/Library/Containers", "沙箱容器", nil),
+            ("/Library/Saved Application State", "窗口恢复状态", ".savedState"),
+            ("/Library/HTTPStorages", "网络存储", nil),
+            ("/Library/Logs", "应用日志", nil),
+            ("/Library/WebKit", "WebKit 数据", nil)
+        ]
+
+        let home = policy.home
+        guard let homeDev = try? SafeDirectory(path: home).ownIdentity.device else { return [] }
+        var grouped: [String: [OrphanLeftoverItem]] = [:]
+
+        for loc in locations {
+            try Task.checkCancellation()
+            let dir = home + loc.relative
+            guard let listed = FastDirectoryReader.list(dir), listed.device == homeDev else { continue }
+            for entry in listed.entries where entry.entry.device == homeDev && entry.entry.is_link == 0 {
+                let name = entry.name
+                if let suffix = loc.stripSuffix {
+                    guard name.hasSuffix(suffix) else { continue }
+                }
+                let rawID = loc.stripSuffix.map { String(name.dropLast($0.count)) } ?? name
+                let lowerID = rawID.lowercased()
+                // Only match well-formed reverse-DNS bundle identifiers (at least 3 dot segments, known TLD prefix)
+                guard Self.looksLikeThirdPartyBundleID(lowerID) else { continue }
+                if protectedPrefixes.contains(where: { lowerID.hasPrefix($0) }) { continue }
+                // Skip if exact ID or parent/child bundle ID is installed
+                if knownIDs.contains(lowerID) { continue }
+                if knownIDs.contains(where: { lowerID.hasPrefix($0 + ".") || $0.hasPrefix(lowerID + ".") }) { continue }
+                // Skip if the last segment matches a currently installed app's display name
+                if let lastSeg = lowerID.split(separator: ".").last.map(String.init),
+                   lastSeg.count >= 4, knownNames.contains(where: { $0.replacingOccurrences(of: " ", with: "") == lastSeg }) {
+                    continue
+                }
+                let fullPath = dir + "/" + name
+                if policy.protectedDenial(fullPath) != nil { continue }
+                let bytes = DiskTreeScanner.quickPhysicalSize(path: fullPath, rootDevice: homeDev)
+                guard bytes > 0 else { continue }
+                grouped[rawID, default: []].append(OrphanLeftoverItem(
+                    id: UUID(),
+                    path: fullPath,
+                    locationTitle: loc.title,
+                    bytes: bytes
+                ))
+            }
+        }
+
+        return grouped.map { id, items in
+            let friendly = id.split(separator: ".").last.map(String.init) ?? id
+            return OrphanLeftoverGroup(
+                bundleIdentifier: id,
+                displayName: friendly.prefix(1).uppercased() + friendly.dropFirst(),
+                items: items.sorted { $0.bytes > $1.bytes }
+            )
+        }
+        .filter { $0.totalBytes >= 4096 }
+        .sorted { $0.totalBytes > $1.totalBytes }
+    }
+
+    public func removeLeftoverPaths(_ paths: [String], disposition: CleanupDisposition = .directDelete) async throws -> DirectCleanupResult {
+        guard policy.executionEnabled else { throw SweepError.denied(policy.limitation ?? "只读模式") }
+        let home = policy.home
+        let allowedParents = [
+            home + "/Library/Application Support",
+            home + "/Library/Caches",
+            home + "/Library/Preferences",
+            home + "/Library/Containers",
+            home + "/Library/Saved Application State",
+            home + "/Library/HTTPStorages",
+            home + "/Library/Logs",
+            home + "/Library/WebKit"
+        ]
+        var removed: [Candidate] = []
+        var failed: [DirectCleanupFailure] = []
+        var freedBytes: Int64 = 0
+
+        for path in paths {
+            do {
+                let parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+                guard allowedParents.contains(parentPath) else {
+                    throw SweepError.denied("残留路径不在允许的 ~/Library 子目录范围内")
+                }
+                let leaf = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+                guard !leaf.hasPrefix("com.apple."), !leaf.contains("appsweep"), !leaf.contains("app-sweep") else {
+                    throw SweepError.denied("Apple 或本应用数据始终受保护")
+                }
+                let parent = try SafeDirectory(path: parentPath)
+                let id = try parent.identity(URL(fileURLWithPath: path).lastPathComponent)
+                guard !id.isLink, id.owner == as_current_uid() else {
+                    throw SweepError.denied("残留项为符号链接或不属于当前用户")
+                }
+                let bytes = DiskTreeScanner.quickPhysicalSize(path: path, rootDevice: id.device)
+                let url = URL(fileURLWithPath: path)
+                if disposition == .moveToTrash {
+                    #if os(macOS)
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    #else
+                    try FileManager.default.removeItem(at: url)
+                    #endif
+                } else {
+                    try FileManager.default.removeItem(at: url)
+                }
+                removed.append(Candidate(
+                    id: UUID(), path: path, category: .cache, bundleIdentifier: nil,
+                    evidence: [.init(kind: .validatedRule, detail: "已卸载应用的孤儿残留目录", verified: true)],
+                    rule: "orphan-leftover-v3", identity: id, bytes: bytes, retentionReason: nil
+                ))
+                freedBytes += bytes
+            } catch {
+                failed.append(DirectCleanupFailure(id: UUID(), path: path, reason: error.localizedDescription))
+            }
+        }
+        return DirectCleanupResult(
+            disposition: disposition,
+            removedItems: removed,
+            failedItems: failed,
+            freedBytes: freedBytes,
+            issue: failed.isEmpty ? nil : "有 \(failed.count) 项残留未能清理"
+        )
+    }
+
+    /// Resets a third-party application to its initial state by clearing its caches, preferences,
+    /// saved state, and support files while keeping the `.app` bundle completely untouched.
+    public func resetApplication(at appPath: String, disposition: CleanupDisposition = .moveToTrash) async throws -> AppResetResult {
+        guard policy.executionEnabled else { throw SweepError.denied(policy.limitation ?? "只读模式") }
+        let app = try AppInspector.inspect(appPath, verifySignature: false)
+        guard !app.bundleIdentifier.lowercased().hasPrefix("com.apple."),
+              !app.bundleIdentifier.lowercased().contains("appsweep") else {
+            throw SweepError.denied("不能重置 Apple 系统应用或 App Sweep 自身")
+        }
+        try ActivityInspector.ensureStopped(bundleID: app.bundleIdentifier, applicationPath: appPath, userHome: policy.home)
+
+        let id = app.bundleIdentifier
+        let home = policy.home
+        let candidatePaths = [
+            home + "/Library/Caches/" + id,
+            home + "/Library/Preferences/" + id + ".plist",
+            home + "/Library/Saved Application State/" + id + ".savedState",
+            home + "/Library/Application Support/" + id,
+            home + "/Library/HTTPStorages/" + id,
+            home + "/Library/WebKit/" + id,
+            home + "/Library/Logs/" + id
+        ].filter { FileManager.default.fileExists(atPath: $0) }
+
+        guard !candidatePaths.isEmpty else {
+            return AppResetResult(applicationPath: appPath, applicationName: app.name, clearedCount: 0, freedBytes: 0, recoveryBatchID: nil, issue: "未发现该应用的可重置配置文件或缓存")
+        }
+
+        let result = try await removeLeftoverPaths(candidatePaths, disposition: disposition)
+        #if os(macOS)
+        // Flush cfprefsd cache for the reset bundle identifier so defaults take effect cleanly
+        _ = try? BoundedProcess.capture("/usr/bin/defaults", arguments: ["delete", id], timeout: 5, mergeStderr: true)
+        #endif
+        return AppResetResult(
+            applicationPath: appPath,
+            applicationName: app.name,
+            clearedCount: result.removedItems.count,
+            freedBytes: result.freedBytes,
+            recoveryBatchID: nil,
+            issue: result.issue
+        )
+    }
+
+    // MARK: - Helpers
+
+    static func looksLikeThirdPartyBundleID(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 3 else { return false }
+        let validTLDs: Set<String> = ["com", "org", "net", "io", "dev", "app", "co", "me", "ai", "cn", "de", "fr", "jp", "uk", "ch", "se", "nl", "ru", "im", "cc", "xyz", "so", "gg"]
+        guard let first = parts.first, validTLDs.contains(String(first)) else { return false }
+        return parts.allSatisfy { seg in
+            !seg.isEmpty && seg.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || "-_".unicodeScalars.contains($0) }
+        }
+    }
+
+    private static func homebrewCaskAppNames() -> Set<String> {
+        var names = Set<String>()
+        for caskroom in ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"] {
+            guard let casks = try? FileManager.default.contentsOfDirectory(atPath: caskroom) else { continue }
+            for cask in casks {
+                let caskPath = caskroom + "/" + cask
+                guard let versions = try? FileManager.default.contentsOfDirectory(atPath: caskPath) else { continue }
+                for ver in versions where !ver.hasPrefix(".") {
+                    let verPath = caskPath + "/" + ver
+                    if let items = try? FileManager.default.contentsOfDirectory(atPath: verPath) {
+                        for item in items where item.hasSuffix(".app") {
+                            names.insert(item.lowercased())
+                        }
+                    }
+                }
+            }
+        }
+        return names
+    }
+
+    private static func lastUsedDate(for path: String) -> Date? {
+        #if os(macOS)
+        guard let item = MDItemCreate(kCFAllocatorDefault, path as CFString),
+              let raw = MDItemCopyAttribute(item, kMDItemLastUsedDate) else { return nil }
+        return raw as? Date
+        #else
+        return nil
+        #endif
+    }
+}

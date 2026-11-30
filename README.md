@@ -1,0 +1,46 @@
+# App Sweep 3.2.0
+
+A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
+
+## Highlights in v3.2.0
+
+- **Menu-Bar-First Architecture**: Launches quietly into the macOS Menu Bar without popping open a main window or cluttering the Dock (`LSUIElement = true`). Clicking the status icon opens a compact live telemetry popover; closing the main window (`×` or `⌘W`) returns to Menu-Bar-only residency, while `⌘Q` exits completely.
+- **Minimal, Configurable Menu Bar**: Clean monochrome template icon by default (zero text clutter), with optional 1 or 2 user-selected live metrics (`Free Disk`, `Memory %`, `CPU %`, `Network Speed`) rendered in compact tabular digits.
+- **Smart Care（智能体检）**: One-click parallel health scan across system/developer caches, stale project build artifacts, uninstalled app leftovers, maintenance checks, and privacy/security auditing.
+- **Cleanup（系统与开发清理）**:
+  - **Tiered Disposition**: Rebuildable caches, logs, compiler/package caches (Xcode, Darwin Clang/Swift `ModuleCache`, Cargo, Go, SwiftPM, Gradle, CocoaPods, Homebrew downloads & API index, npm/pnpm/Yarn/Bun, `uv`, JetBrains, Playwright), AI tool caches, messaging/media temp caches (strictly protecting chat databases and user files), and stale downloads free disk space immediately — while high-risk user data and application uninstalls remain undoable in the Recovery vault.
+  - **File-Level Granular Safety**: Automatically skips actively open file descriptors, running browsers/processes, and SQLite (`-wal`/`-shm`/`-journal`) lock files while safely reclaiming idle sibling caches and logs.
+- **Space Lens（空间透镜）**: High-speed concurrent single-volume directory analyzer with proportional bubble visualization, breadcrumb drill-down, Finder reveal, and safe cleanup.
+- **My Clutter（我的杂项）**:
+  - **Project Build Artifacts (`purge`)**: Detects stale `node_modules`, `target/`, `.build/`, `Pods/`, `.next/`, `dist/`, `.venv/`, and `__pycache__`.
+  - **Exact Duplicates**: 3-stage deduplication (size → edge hash → full SHA-256) with hard-link protection.
+  - **Similar Images**: On-device `Vision.framework` feature-print clustering with best-photo selection.
+  - **Large & Old Files**: Filter by file category and last-accessed age.
+- **Performance & Extensions（性能与扩展）**: DNS flush, QuickLook reset, LaunchServices rebuild, user font cache reset, local APFS snapshot thinning, `LaunchAgents` / `LaunchDaemons` inspection, and unified macOS / browser Extensions management.
+- **Applications（应用管理）**: Deep uninstaller, one-click **App Reset** (clears caches & preferences while preserving `.app`), automatic **Orphan Leftovers** scanner, zero-polling **Trash Sentinel** (detects trashed apps with duplicate-install protection), and architecture/language optimization.
+- **Protection（隐私与安全）**: Browser privacy cleanup (Safari, Chrome, Firefox, Arc, Edge, Brave with running-browser protection), recent document lists, `crontab` & shell persistence inspection, and code-signature auditing.
+- **One-Time Full Disk Access Guidance**: Detects actual Full Disk Access readiness on launch and guides one-time authorization to avoid repetitive per-folder macOS permission dialogs.
+- **Native CLI (`app-sweep`)**: Scriptable `clean`, `purge`, `analyze`, `optimize`, `extensions`, `status`, `leftovers`, `reset`, and `privacy` commands (`--dry-run` by default, `--json` for automation).
+
+## Requirements & Build
+
+- **macOS 12+** on **Apple Silicon (`arm64`)** and **Intel (`x86_64`)**
+- **Swift 6** / Xcode or macOS Command Line Tools
+
+Build from source:
+```bash
+swift build -c release
+```
+
+Package `App Sweep.app` locally (ad-hoc signed, source-first open-source build):
+```bash
+APP_SWEEP_BUILD_HOST=local APP_SWEEP_BUILD_MODE=development bash script/build_guest.sh
+```
+
+> Note: App Sweep is distributed as a source-first open-source project without a paid Apple Developer ID notarization pipeline. Local builds are ad-hoc signed. After upgrading a local build, re-enable **Full Disk Access** once in **System Settings → Privacy & Security → Full Disk Access** to avoid per-folder prompts.
+
+## License & Security
+
+- [MIT License](LICENSE)
+- [Security Policy](SECURITY.md)
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
