@@ -15,6 +15,7 @@ struct SweepWindow: View {
     @State private var appSubTab = 0 // 0: 已安装应用, 1: 孤儿残留
     @State private var selectedLeftoverPaths = Set<String>()
     @State private var showResetConfirm = false
+    @State private var showStopProcessesConfirm = false
     @State private var hoveredWorkspace: SweepStore.Workspace?
     @State private var menuBarMetrics: [MenuBarMetric] = MenuBarPreferences.loadMetrics()
     @Namespace private var sidebarNS
@@ -65,7 +66,7 @@ struct SweepWindow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         Text("App Sweep").font(SketchFont.body(15.5, weight: .semibold)).foregroundColor(palette.ink)
-                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.2"))
+                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.3"))
                             .font(SketchFont.mono(10))
                             .foregroundColor(palette.secondary)
                     }
@@ -194,6 +195,17 @@ struct SweepWindow: View {
             Button("确认重置", role: .destructive) { store.resetSelectedApplication() }
         } message: {
             Text("将清理该应用的缓存、偏好设置和本地支持文件，保留 .app 本体不变，应用将恢复为首次安装状态。")
+        }
+        .alert("确认关停应用进程并重新扫描？", isPresented: $showStopProcessesConfirm) {
+            Button("取消", role: .cancel) { }
+            Button("立即关停并重新扫描", role: .destructive) { store.stopSelectedAppProcessesAndRescan() }
+        } message: {
+            let appName = store.selectedApp.map { path in
+                store.apps.first(where: { $0.path == path })?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            } ?? "该应用"
+            let procList = store.runningProcessesForSelectedApp.prefix(4).map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
+            let suffix = store.runningProcessesForSelectedApp.count > 4 ? " 等 \(store.runningProcessesForSelectedApp.count) 个进程" : ""
+            Text("将立即关闭「\(appName)」及其后台进程（\(procList)\(suffix)），并移除关联的用户会话后台重启项。未保存的工作可能会丢失。关停后将自动重新扫描卸载清单。")
         }
         .overlay(alignment: .topTrailing) {
             if let notice = store.completionNotice {
@@ -384,6 +396,24 @@ struct SweepWindow: View {
              app.bundleIdentifier.localizedCaseInsensitiveContains(applicationSearch) || app.path.localizedCaseInsensitiveContains(applicationSearch))
         }
     }
+    private var duplicateApplicationKeys: Set<String> {
+        var counts: [String: Int] = [:]
+        for app in visibleApplications {
+            let key = app.bundleIdentifier.isEmpty ? app.name.lowercased() : app.bundleIdentifier.lowercased()
+            counts[key, default: 0] += 1
+        }
+        return Set(counts.filter { $0.value > 1 }.keys)
+    }
+    private func isDuplicateApplication(_ app: ApplicationIdentity) -> Bool {
+        let key = app.bundleIdentifier.isEmpty ? app.name.lowercased() : app.bundleIdentifier.lowercased()
+        return duplicateApplicationKeys.contains(key)
+    }
+    private func duplicateCount(for app: ApplicationIdentity) -> Int {
+        let key = app.bundleIdentifier.isEmpty ? app.name.lowercased() : app.bundleIdentifier.lowercased()
+        return visibleApplications.filter {
+            ($0.bundleIdentifier.isEmpty ? $0.name.lowercased() : $0.bundleIdentifier.lowercased()) == key
+        }.count
+    }
     private var uninstallWorkspace: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -516,21 +546,30 @@ struct SweepWindow: View {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     ForEach(visibleApplications) { app in
                         let selected = store.selectedApp == app.path
+                        let isDup = isDuplicateApplication(app)
+                        let info = store.enrichedApps[app.path]
                         Button { selectApplication(app.path) } label: {
                             HStack(spacing: 9) {
                                 ApplicationIcon(path: app.path, size: 28)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(app.name).font(SketchFont.body(13, weight: selected ? .semibold : .medium)).foregroundColor(palette.ink).lineLimit(1).truncationMode(.middle)
                                     if app.requiresPrerequisiteReview {
-                                        if let info = store.enrichedApps[app.path], info.bytes > 0 {
+                                        if let info, info.bytes > 0 {
                                             Text("\(byteText(info.bytes)) · 含后台组件").font(SketchFont.mono(10.5)).foregroundColor(palette.secondary)
                                         } else {
                                             Text("含后台组件 · 需核对").font(SketchFont.body(11)).foregroundColor(palette.secondary)
                                         }
                                     } else if app.protectedReason != nil {
                                         Text("已保留 · 查看原因").font(SketchFont.body(11)).foregroundColor(palette.secondary)
-                                    } else if let info = store.enrichedApps[app.path], info.bytes > 0 {
-                                        Text(byteText(info.bytes)).font(SketchFont.mono(10.5)).foregroundColor(palette.secondary)
+                                    } else if let info, info.bytes > 0 {
+                                        let verText = isDup ? (info.versionSummary.map { " · \($0)" } ?? "") : ""
+                                        Text(byteText(info.bytes) + verText).font(SketchFont.mono(10.5)).foregroundColor(palette.secondary).lineLimit(1).truncationMode(.tail)
+                                    }
+                                    if isDup || !app.isInStandardApplicationsFolder {
+                                        Text(app.isInStandardApplicationsFolder ? "正式安装 · \(app.compactLocationLabel)" : "副本 · \(app.compactLocationLabel)")
+                                            .font(SketchFont.mono(10))
+                                            .foregroundColor(app.isInStandardApplicationsFolder ? palette.accent : palette.warning)
+                                            .lineLimit(1).truncationMode(.middle)
                                     }
                                 }
                                 Spacer(minLength: 0)
@@ -563,6 +602,9 @@ struct SweepWindow: View {
             VStack(alignment: .leading, spacing: 10) {
                 applicationContext(path)
                 if let report = store.report, report.applicationPath == path {
+                    if !store.runningProcessesForSelectedApp.isEmpty {
+                        runningProcessBanner
+                    }
                     HStack(spacing: 12) {
                         Toggle("同时清理用户数据", isOn: Binding(get: { store.includeUserData }, set: { store.toggleData($0) }))
                             .toggleStyle(SketchCheckbox()).font(SketchFont.body(12.5)).disabled(store.busy)
@@ -615,12 +657,18 @@ struct SweepWindow: View {
                         .font(SketchFont.body(17, weight: .semibold)).foregroundColor(palette.ink).lineLimit(1).truncationMode(.middle)
                     if let enriched {
                         StudioBadge(text: enriched.installSource.rawValue, tone: .accent)
+                        if let ver = enriched.versionSummary {
+                            Text(ver).font(SketchFont.mono(11)).foregroundColor(palette.secondary)
+                        }
                         if enriched.bytes > 0 {
                             Text(byteText(enriched.bytes)).font(SketchFont.mono(11.5)).foregroundColor(palette.secondary)
                         }
                         if enriched.isUnusedOver90Days {
                             StudioBadge(text: "超 90 天未用", tone: .warning)
                         }
+                    }
+                    if let app, !app.isInStandardApplicationsFolder {
+                        StudioBadge(text: "非标准目录副本", tone: .warning)
                     }
                     Spacer(minLength: 4)
                     if app?.protectedReason == nil {
@@ -635,7 +683,17 @@ struct SweepWindow: View {
                 }
                 Text(path).font(SketchFont.mono(10.5)).foregroundColor(palette.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(path)
                 if let identifier = app?.bundleIdentifier, !identifier.isEmpty {
-                    Text(identifier).font(SketchFont.mono(10.5)).foregroundColor(palette.secondary.opacity(0.85)).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(identifier)
+                    let modText = enriched?.modifiedAt.map { " · 更新于 " + Self.shortDateFormatter.string(from: $0) } ?? ""
+                    Text(identifier + modText).font(SketchFont.mono(10.5)).foregroundColor(palette.secondary.opacity(0.85)).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(identifier)
+                }
+                if let app, isDuplicateApplication(app) {
+                    let count = duplicateCount(for: app)
+                    Text(app.isInStandardApplicationsFolder
+                         ? "本机存在 \(count) 个同标识副本；当前为「\(app.compactLocationLabel)」中的正式安装版，通常建议保留。"
+                         : "本机存在 \(count) 个同标识副本；当前位于非标准目录（\(app.compactLocationLabel)），多为历史备份或回滚副本。")
+                        .font(SketchFont.body(11.5))
+                        .foregroundColor(app.isInStandardApplicationsFolder ? palette.accent : palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let reason = app?.protectedReason { Text(reason).font(SketchFont.body(12)).foregroundColor(palette.secondary).fixedSize(horizontal: false, vertical: true) }
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -643,12 +701,44 @@ struct SweepWindow: View {
         .padding(14)
         .studioCard(cornerRadius: 13)
     }
+    private static let shortDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+    private var runningProcessBanner: some View {
+        let procs = store.runningProcessesForSelectedApp
+        let summary = procs.prefix(3).map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
+            + (procs.count > 3 ? " 等 \(procs.count) 个进程" : "")
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 16))
+                .foregroundColor(palette.warning)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("检测到 \(procs.count) 个应用进程正在运行，当前已暂停卸载")
+                    .font(SketchFont.body(12.5, weight: .semibold))
+                    .foregroundColor(palette.ink)
+                Text(summary)
+                    .font(SketchFont.mono(10.5))
+                    .foregroundColor(palette.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button("关停进程并重新扫描…") { showStopProcessesConfirm = true }
+                .buttonStyle(StudioSecondaryButton(compact: true))
+                .disabled(store.busy)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(palette.warning.opacity(0.10))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.warning.opacity(0.35), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
     private func selectApplication(_ path: String) {
         guard !store.busy, !store.preparationRequired, store.workspace == .uninstall,
               store.selectedApp != path else { return }
         // A newly chosen app must never inherit another app's registered plan.
         store.closeUnusedDependencyReview()
-        store.selectedApp = path; store.report = nil; store.plan = nil; store.combinedReview = nil
+        store.selectedApp = path; store.runningProcessesForSelectedApp = []; store.report = nil; store.plan = nil; store.combinedReview = nil
         store.selected.removeAll(); store.includeUserData = false
         store.retainedItems = []; store.retainedIssues = []; store.message = ""; store.error = false; store.completionNotice = nil
         store.scan()

@@ -435,6 +435,29 @@ public struct ApplicationIdentity: Sendable, Identifiable, Equatable {
     public var requiresPrerequisiteReview: Bool {
         protectedReason == AppInspector.privilegedHelperProtectionReason
     }
+    /// True when the application is installed directly in `/Applications` or `~/Applications`.
+    public var isInStandardApplicationsFolder: Bool {
+        guard !path.isEmpty else { return false }
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        return parent == "/Applications" || (parent.hasPrefix("/Users/") && parent.hasSuffix("/Applications") && parent.split(separator: "/").count == 3)
+    }
+    /// Short, user-readable parent folder label for distinguishing duplicate app copies.
+    public var compactLocationLabel: String {
+        guard !path.isEmpty else { return "" }
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        if parent == "/Applications" { return "应用程序" }
+        if parent.hasPrefix("/Users/") && parent.hasSuffix("/Applications") && parent.split(separator: "/").count == 3 {
+            return "用户应用程序"
+        }
+        let parts = parent.split(separator: "/").map(String.init)
+        if parts.count >= 3 && parts[0] == "Users" {
+            let rel = Array(parts.dropFirst(2))
+            if rel.count <= 2 { return "~/" + rel.joined(separator: "/") }
+            return "~/" + rel.first! + "/…/" + rel.last!
+        }
+        if parts.count <= 2 { return parent }
+        return "/" + parts.first! + "/…/" + parts.last!
+    }
     /// Controls default visibility in the Uninstaller catalog before enabling "show retained apps".
     /// Standard-location third-party apps that only require privileged-helper dependency review
     /// stay visible so users can inspect them and run prerequisite verification, while Apple/system
@@ -442,8 +465,7 @@ public struct ApplicationIdentity: Sendable, Identifiable, Equatable {
     public var isVisibleByDefaultInCatalog: Bool {
         if protectedReason == nil { return true }
         guard requiresPrerequisiteReview, !path.isEmpty else { return false }
-        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
-        return parent == "/Applications" || (parent.hasPrefix("/Users/") && parent.hasSuffix("/Applications") && parent.split(separator: "/").count == 3)
+        return isInStandardApplicationsFolder
     }
     // In-process discovery evidence only; never serialized or used to authorize
     // a move. Unusual installation nodes retain their physical metadata owner.

@@ -17,11 +17,26 @@ public struct EnrichedApplicationInfo: Identifiable, Sendable, Hashable, Codable
     public let name: String
     public let bundleIdentifier: String
     public let version: String?
+    public let buildVersion: String?
     public let bytes: Int64
     public let lastUsedAt: Date?
+    public let modifiedAt: Date?
     public let installSource: ApplicationInstallSource
     public let signed: Bool
     public let protectedReason: String?
+
+    public var versionSummary: String? {
+        switch (version?.trimmingCharacters(in: .whitespacesAndNewlines), buildVersion?.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        case let (v?, b?) where !v.isEmpty && !b.isEmpty && v != b:
+            return "v\(v) (\(b))"
+        case let (v?, _) where !v.isEmpty:
+            return "v\(v)"
+        case let (_, b?) where !b.isEmpty:
+            return "Build \(b)"
+        default:
+            return nil
+        }
+    }
 
     public var isUnusedOver90Days: Bool {
         guard let lastUsedAt else { return false }
@@ -75,8 +90,11 @@ public actor ApplicationManagementService {
             var st = stat()
             let dev: UInt64 = lstat(app.path, &st) == 0 ? UInt64(st.st_dev) : 0
             let bytes = dev > 0 ? DiskTreeScanner.quickPhysicalSize(path: app.path, rootDevice: dev) : 0
-            let version = (try? AppInspector.metadata(app.path, component: false).0["CFBundleShortVersionString"] as? String)
+            let info = (try? AppInspector.metadata(app.path, component: false).0) ?? [:]
+            let version = info["CFBundleShortVersionString"] as? String
+            let buildVersion = info["CFBundleVersion"] as? String
             let lastUsed = Self.lastUsedDate(for: app.path)
+            let modifiedAt = (try? FileManager.default.attributesOfItem(atPath: app.path)[.modificationDate] as? Date)
             let source: ApplicationInstallSource = {
                 if FileManager.default.fileExists(atPath: app.path + "/Contents/_MASReceipt/receipt") { return .appStore }
                 if homebrewApps.contains(url.lastPathComponent.lowercased()) { return .homebrew }
@@ -87,8 +105,10 @@ public actor ApplicationManagementService {
                 name: app.name,
                 bundleIdentifier: app.bundleIdentifier,
                 version: version,
+                buildVersion: buildVersion,
                 bytes: bytes,
                 lastUsedAt: lastUsed,
+                modifiedAt: modifiedAt,
                 installSource: source,
                 signed: app.signed,
                 protectedReason: app.protectedReason

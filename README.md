@@ -1,8 +1,11 @@
-# App Sweep 3.2.2
+# App Sweep 3.2.3
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.2.2
+## Highlights in v3.2.3
+
+- **Stop Running App Processes & Re-scan（关停运行中进程并重新扫描卸载）**: When an application or its embedded background components (such as LoginItems or Finder extensions) are running and blocking uninstall, the Uninstaller detail view now surfaces a prominent banner listing the exact running process names and PIDs, with an explicit warning confirmation dialog to terminate them, clear user-session respawn jobs, and immediately re-scan the uninstall plan.
+- **Duplicate App Disambiguation（重复应用版本与位置区分）**: Clearly differentiates multiple copies of the same application in both the sidebar and detail header using version/build numbers, last-modified timestamps, and compact location tags (`正式安装 · 应用程序` vs `副本 · ~/.…/rollback`).
 
 - **Smarter Application Catalog & Helper Visibility（应用目录与后台组件可见性优化）**: Third-party applications installed in `/Applications` or `~/Applications` that declare `SMPrivilegedExecutables` or system extensions now remain visible in the default Uninstaller list with a clear `含后台组件` indicator so users can inspect them and run prerequisite verification, while nested helper/updater `.app` bundles under `~/Library/Application Support/` are classified as support components instead of masquerading as standalone apps.
 - **Expanded Orphan Leftovers Coverage（孤儿残留扫描增强）**: Prevents leftover helper `.app` bundles in `~/Library/` from masking uninstalled parent apps, and adds detection/cleanup for TeamID- and `group.`-prefixed `Group Containers`, `Application Scripts`, and `HTTPStorages/*.binarycookies`.

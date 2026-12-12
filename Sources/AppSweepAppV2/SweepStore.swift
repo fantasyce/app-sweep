@@ -93,6 +93,7 @@ final class SweepStore: ObservableObject {
     @Published var query = "" { didSet { if query != oldValue { reconcileApplicationSelection() } } }
     @Published var showRetainedApps = false { didSet { if showRetainedApps != oldValue { reconcileApplicationSelection() } } }
     @Published var selectedApp: String?
+    @Published var runningProcessesForSelectedApp: [RunningApplicationProcess] = []
     var applicationPickerRoot: URL?
     @Published var report: ScanReport?
     @Published var overview: CleanupOverview?
@@ -275,6 +276,7 @@ final class SweepStore: ObservableObject {
     private func reconcileApplicationSelection() {
         guard let selectedApp, !filteredApps.contains(where: { $0.path == selectedApp }) else { return }
         self.selectedApp = nil
+        self.runningProcessesForSelectedApp = []
         report = nil; plan = nil; selected.removeAll(); includeUserData = false
     }
     var canReview: Bool {
@@ -390,7 +392,14 @@ final class SweepStore: ObservableObject {
                 guard let path else { throw SweepError.invalid("请先选择一个应用") }
                 let output = try await self.engine.scanApplication(path)
                 try Task.checkCancellation()
+                let appID = self.apps.first(where: { $0.path == path })?.bundleIdentifier
+                    ?? output.candidates.first(where: { $0.category == .application })?.bundleIdentifier
+                let running = await Task.detached(priority: .userInitiated) {
+                    ActivityInspector.runningProcesses(bundleID: appID, applicationPath: path)
+                }.value
+                try Task.checkCancellation()
                 self.report = output
+                self.runningProcessesForSelectedApp = running
                 self.selected = output.recommendedSelectionIDs()
                 self.error = !output.complete
                 // CandidateList presents incomplete discovery once, beside its results.
@@ -462,6 +471,31 @@ final class SweepStore: ObservableObject {
     }
     var hasSystemUninstallPrerequisites: Bool {
         report?.candidates.contains { $0.category == .application && $0.ignoredReason == nil && ($0.retentionReason?.contains("安装了系统辅助组件") ?? false) } == true
+    }
+    func stopSelectedAppProcessesAndRescan() {
+        guard !busy, let path = selectedApp else { return }
+        let appID = apps.first(where: { $0.path == path })?.bundleIdentifier
+            ?? report?.candidates.first(where: { $0.category == .application })?.bundleIdentifier
+            ?? ""
+        guard !appID.isEmpty else { return }
+        start(cancellable: false) {
+            let result = try await Task.detached(priority: .userInitiated) {
+                try await ActivityInspector.terminateProcesses(for: appID, applicationPath: path, force: true)
+            }.value
+            self.runningProcessesForSelectedApp = result.remainingProcesses
+            let output = try await self.engine.scanApplication(path)
+            self.report = output
+            self.selected = output.recommendedSelectionIDs()
+            self.error = !output.complete
+            if !result.remainingProcesses.isEmpty {
+                let names = result.remainingProcesses.map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
+                self.message = "已尝试关停进程，但仍有 \(result.remainingProcesses.count) 个进程在运行（\(names)），可能是系统级守护进程或需要管理员权限。"
+                self.error = true
+            } else if result.terminatedCount > 0 || !result.stoppedLaunchdLabels.isEmpty {
+                self.message = "已关停 \(result.terminatedCount) 个应用进程并重新核对卸载清单。"
+                self.error = false
+            }
+        }
     }
     func closeUnusedDependencyReview() {
         if let pending = dependencyReview {

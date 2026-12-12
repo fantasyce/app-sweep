@@ -7,7 +7,28 @@ import Darwin
 import Glibc
 #endif
 
-enum ActivityInspector {
+public struct RunningApplicationProcess: Identifiable, Sendable, Equatable {
+    public var id: Int32 { pid }
+    public let pid: Int32
+    public let name: String
+    public let executablePath: String
+    public let isEmbeddedComponent: Bool
+
+    public init(pid: Int32, name: String, executablePath: String, isEmbeddedComponent: Bool) {
+        self.pid = pid
+        self.name = name
+        self.executablePath = executablePath
+        self.isEmbeddedComponent = isEmbeddedComponent
+    }
+}
+
+public struct ProcessTerminationResult: Sendable, Equatable {
+    public let terminatedCount: Int
+    public let remainingProcesses: [RunningApplicationProcess]
+    public let stoppedLaunchdLabels: [String]
+}
+
+public enum ActivityInspector {
     struct Entry { let pid: Int32; let command: String }
     static func ensureUnattributedCacheStopped(namespace: String) throws {
         #if os(macOS)
@@ -109,6 +130,119 @@ enum ActivityInspector {
         }
         if identifiers.contains(where: { unresolved.contains($0) }) || (applicationPath != nil && unresolved.contains(applicationPath!)) { throw SweepError.denied("关联后台服务仍已注册，运行状态未确认") }
         #endif
+    }
+
+    /// Inspects currently running processes belonging to the specified third-party application
+    /// (including embedded LoginItems, PlugIns, and XPC/helper binaries inside its `.app` bundle).
+    public static func runningProcesses(bundleID: String?, applicationPath: String?) -> [RunningApplicationProcess] {
+        guard let bundleID, !bundleID.isEmpty else { return [] }
+        let lowerID = bundleID.lowercased()
+        if lowerID.hasPrefix("com.apple.") || lowerID == "org.appsweep.app" || lowerID == "com.fantasyce.appsweep" || lowerID.contains("appsweep") {
+            return []
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard let output = try? BoundedProcess.run("/bin/ps", arguments: ["-ww", "-axo", "pid=,command="], timeout: 3),
+              let entries = try? processes(output, ownPID: ownPID) else { return [] }
+        let lowerAppPath = applicationPath?.lowercased()
+        var matched: [RunningApplicationProcess] = []
+        for entry in entries where entry.pid != ownPID {
+            var isMatch = false
+            var displayName: String?
+            #if os(macOS)
+            if let running = NSRunningApplication(processIdentifier: entry.pid) {
+                if let actual = running.bundleIdentifier?.lowercased(),
+                   actual == lowerID || actual.hasPrefix(lowerID + ".") {
+                    isMatch = true
+                    displayName = running.localizedName
+                }
+            }
+            #endif
+            if !isMatch {
+                if entry.command.contains(bundleID) || (lowerAppPath != nil && entry.command.lowercased().contains(lowerAppPath!)) {
+                    isMatch = true
+                }
+            }
+            guard isMatch else { continue }
+            let execPath = entry.command.split(separator: " ", maxSplits: 1).first.map(String.init) ?? entry.command
+            if SafetyPolicy.contains("/System", execPath) { continue }
+            let leaf = URL(fileURLWithPath: execPath).lastPathComponent
+            let name = (displayName?.isEmpty == false ? displayName! : leaf)
+            let embedded = (lowerAppPath != nil && (
+                entry.command.lowercased().contains(lowerAppPath! + "/contents/library/") ||
+                entry.command.lowercased().contains(lowerAppPath! + "/contents/plugins/") ||
+                entry.command.lowercased().contains(lowerAppPath! + "/contents/xpcservices/")
+            ))
+            matched.append(RunningApplicationProcess(
+                pid: entry.pid,
+                name: name,
+                executablePath: execPath,
+                isEmbeddedComponent: embedded
+            ))
+        }
+        return matched.sorted { $0.pid < $1.pid }
+    }
+
+    /// Terminates running processes (and user-session launchd jobs) belonging to a third-party
+    /// application after explicit user confirmation. Never terminates Apple system apps or App Sweep itself.
+    public static func terminateProcesses(for bundleID: String, applicationPath: String, force: Bool = true) async throws -> ProcessTerminationResult {
+        let lowerID = bundleID.lowercased()
+        guard !lowerID.isEmpty,
+              !lowerID.hasPrefix("com.apple."),
+              lowerID != "org.appsweep.app",
+              lowerID != "com.fantasyce.appsweep",
+              !lowerID.contains("appsweep") else {
+            throw SweepError.denied("不能关停 Apple 系统应用或 App Sweep 自身进程")
+        }
+        let initial = runningProcesses(bundleID: bundleID, applicationPath: applicationPath)
+        var stoppedLabels: [String] = []
+        #if os(macOS)
+        // 1. Remove user-session launchd jobs matching this bundle ID first so launchd does not respawn them.
+        if let listOut = try? BoundedProcess.run("/bin/launchctl", arguments: ["list"], timeout: 3) {
+            for line in listOut.split(separator: "\n") {
+                let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                guard cols.count >= 3 else { continue }
+                let label = String(cols[2])
+                let lowerLabel = label.lowercased()
+                if lowerLabel.contains(lowerID) && !lowerLabel.hasPrefix("com.apple.") && !lowerLabel.contains("appsweep") {
+                    _ = try? BoundedProcess.capture("/bin/launchctl", arguments: ["remove", label], timeout: 3, mergeStderr: true)
+                    stoppedLabels.append(label)
+                }
+            }
+        }
+        // 2. Graceful termination pass (NSRunningApplication.terminate + SIGTERM).
+        for proc in initial {
+            if let running = NSRunningApplication(processIdentifier: proc.pid) {
+                running.terminate()
+            }
+            _ = Darwin.kill(proc.pid, SIGTERM)
+        }
+        // Wait up to 1.5s for graceful exit.
+        for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if runningProcesses(bundleID: bundleID, applicationPath: applicationPath).isEmpty { break }
+        }
+        // 3. Force termination pass if requested and any target process is still alive.
+        if force {
+            let stubborn = runningProcesses(bundleID: bundleID, applicationPath: applicationPath)
+            for proc in stubborn {
+                if let running = NSRunningApplication(processIdentifier: proc.pid) {
+                    running.forceTerminate()
+                }
+                _ = Darwin.kill(proc.pid, SIGKILL)
+            }
+            if !stubborn.isEmpty {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+        }
+        #endif
+        let remaining = runningProcesses(bundleID: bundleID, applicationPath: applicationPath)
+        let remainingPIDs = Set(remaining.map(\.pid))
+        let terminatedCount = initial.filter { !remainingPIDs.contains($0.pid) }.count
+        return ProcessTerminationResult(
+            terminatedCount: terminatedCount,
+            remainingProcesses: remaining,
+            stoppedLaunchdLabels: stoppedLabels
+        )
     }
 }
 struct CapturedProcess { let status: Int32; let text: String }

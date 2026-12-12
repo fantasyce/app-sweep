@@ -305,6 +305,17 @@ import Darwin
     let orphanGroupsWithMain = try await appMgmt.scanOrphanLeftovers(installedApps: [privApp, foundUpdater])
     try check(!orphanGroupsWithMain.contains { $0.bundleIdentifier == "com.macpaw.CleanMyMac5" }, "Installed parent app must suppress its own Group Containers from orphan list")
     print("PASS [v3-11] Privileged helper catalog visibility, Library support updater guard & Group Containers/binarycookies orphan detection verified")
+
+    // 12. v3.2.3 Duplicate app disambiguation labels & safe process termination guards
+    let stdCopy = ApplicationIdentity(path: "/Applications/Demo.app", name: "Demo", bundleIdentifier: "com.example.demo", signed: true, protectedReason: nil)
+    let backupCopy = ApplicationIdentity(path: "/Users/alice/.demo/backups/2026-09-25/rollback/Demo.app", name: "Demo", bundleIdentifier: "com.example.demo", signed: true, protectedReason: nil)
+    try check(stdCopy.isInStandardApplicationsFolder && stdCopy.compactLocationLabel == "应用程序", "Standard /Applications label mismatch")
+    try check(!backupCopy.isInStandardApplicationsFolder && backupCopy.compactLocationLabel == "~/.demo/…/rollback", "Non-standard backup location label mismatch")
+    try check(ActivityInspector.runningProcesses(bundleID: "org.appsweep.app", applicationPath: "/Applications/App Sweep.app").isEmpty, "Must never list App Sweep as terminable target")
+    var blockedApple = false
+    do { _ = try await ActivityInspector.terminateProcesses(for: "com.apple.Finder", applicationPath: "/System/Library/CoreServices/Finder.app") } catch is SweepError { blockedApple = true }
+    try check(blockedApple, "Must refuse terminating Apple system apps")
+    print("PASS [v3-12] Duplicate app disambiguation labels & process-stop safety guards verified")
 }
 
 private func checkUnwrap<T>(_ value: T?, _ message: String) throws -> T {

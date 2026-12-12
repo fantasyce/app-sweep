@@ -110,5 +110,41 @@ final class ApplicationLeftoverScannerTests: XCTestCase {
         XCTAssertEqual(found.protectedReason, AppInspector.librarySupportAppProtectionReason)
         XCTAssertFalse(found.isVisibleByDefaultInCatalog)
     }
+
+    func testDuplicateLocationLabelsAndProtectedProcessTerminationGuards() async throws {
+        let standardApp = ApplicationIdentity(
+            path: "/Applications/Financial Assistant.app",
+            name: "Financial Assistant",
+            bundleIdentifier: "com.example.financial",
+            signed: true,
+            protectedReason: nil
+        )
+        let rollbackApp = ApplicationIdentity(
+            path: "/Users/alice/.finance/reports/2026-09-27/rollback/Financial Assistant.app",
+            name: "Financial Assistant",
+            bundleIdentifier: "com.example.financial",
+            signed: true,
+            protectedReason: nil
+        )
+        XCTAssertTrue(standardApp.isInStandardApplicationsFolder)
+        XCTAssertEqual(standardApp.compactLocationLabel, "应用程序")
+        XCTAssertFalse(rollbackApp.isInStandardApplicationsFolder)
+        XCTAssertEqual(rollbackApp.compactLocationLabel, "~/.finance/…/rollback")
+
+        XCTAssertTrue(ActivityInspector.runningProcesses(bundleID: "com.apple.Finder", applicationPath: "/System/Library/CoreServices/Finder.app").isEmpty)
+        XCTAssertTrue(ActivityInspector.runningProcesses(bundleID: "org.appsweep.app", applicationPath: "/Applications/App Sweep.app").isEmpty)
+        do {
+            _ = try await ActivityInspector.terminateProcesses(for: "com.apple.Finder", applicationPath: "/System/Library/CoreServices/Finder.app")
+            XCTFail("Must refuse terminating Apple system apps")
+        } catch is SweepError {
+            // expected
+        }
+        do {
+            _ = try await ActivityInspector.terminateProcesses(for: "org.appsweep.app", applicationPath: "/Applications/App Sweep.app")
+            XCTFail("Must refuse terminating App Sweep itself")
+        } catch is SweepError {
+            // expected
+        }
+    }
 }
 #endif
