@@ -280,6 +280,35 @@ public actor ApplicationManagementService {
         )
     }
 
+    /// Targeted post-uninstall cleanup: removes remaining exclusive orphan leftovers (including
+    /// child bundle IDs and TeamID-prefixed Group Containers / Application Scripts) belonging ONLY
+    /// to the just-uninstalled application.
+    public func removeLeftoversForUninstalledApp(
+        bundleIdentifier: String,
+        installedApps: [ApplicationIdentity]? = nil,
+        disposition: CleanupDisposition = .moveToTrash
+    ) async throws -> DirectCleanupResult {
+        let target = bundleIdentifier.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty,
+              !target.hasPrefix("com.apple."),
+              target != "org.appsweep.app",
+              target != "com.fantasyce.appsweep",
+              !target.contains("appsweep") else {
+            return DirectCleanupResult(disposition: disposition, removedItems: [], failedItems: [], freedBytes: 0, issue: nil)
+        }
+        let groups = try await scanOrphanLeftovers(installedApps: installedApps)
+        let matchedPaths = groups
+            .filter { group in
+                let gid = group.bundleIdentifier.lowercased()
+                return gid == target || gid.hasPrefix(target + ".")
+            }
+            .flatMap { $0.items.map(\.path) }
+        guard !matchedPaths.isEmpty else {
+            return DirectCleanupResult(disposition: disposition, removedItems: [], failedItems: [], freedBytes: 0, issue: nil)
+        }
+        return try await removeLeftoverPaths(matchedPaths, disposition: disposition)
+    }
+
     /// Resets a third-party application to its initial state by clearing its caches, preferences,
     /// saved state, and support files while keeping the `.app` bundle completely untouched.
     public func resetApplication(at appPath: String, disposition: CleanupDisposition = .moveToTrash) async throws -> AppResetResult {

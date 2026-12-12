@@ -522,6 +522,10 @@ final class SweepStore: ObservableObject {
                 removedHelperLabels = helperResult.removedLabels
                 remainingHelpers = helperResult.remainingHelpers
                 cancelledAdmin = helperResult.cancelledByUser
+                // SecurityAgent steals focus during the native macOS Touch ID / password prompt;
+                // bring App Sweep's window right back to the foreground so the user stays on this page.
+                NSApp?.activate(ignoringOtherApps: true)
+                NSApp?.windows.first(where: { $0.isVisible && $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
             }
             // Refresh processes and helpers after cleanup, then immediately re-scan uninstall report.
             let (freshRunning, freshHelpers) = await Task.detached(priority: .userInitiated) {
@@ -622,15 +626,38 @@ final class SweepStore: ObservableObject {
             return
         }
         guard let plan else { return }; self.plan = nil
+        let uninstallApp = plan.items.first(where: { $0.category == .application })
+        self.scanStartedAt = Date()
+        self.scanProgress = ScanProgress(
+            stage: uninstallApp != nil
+                ? "正在校验应用指纹并移入恢复区（大应用可能需 1–2 分钟）…"
+                : "正在将所选项目移入恢复区…",
+            discoveredCount: plan.items.count
+        )
         start(cancellable: false) {
+            defer { self.scanProgress = nil; self.scanStartedAt = nil }
             let result = try await self.engine.execute(planID: plan.id)
             self.rememberRecovery([RecentRecovery(origin:.user,batchID:result.id)])
             self.retainedIssues = result.retainedIssues ?? []
+            var extraLeftoverCount = 0
+            var extraLeftoverBytes: Int64 = 0
             if result.status == .isolated {
                 let moved = Set(plan.items.map(\.id))
                 self.retainedItems = self.report?.candidates.filter { !moved.contains($0.id) } ?? []
-                if let app = plan.items.first(where: { $0.category == .application }) {
+                if let app = uninstallApp {
                     self.apps.removeAll { $0.path == app.path || $0.path.hasPrefix(app.path + "/") }; self.selectedApp = nil
+                    if plan.includeUserData, let bid = app.bundleIdentifier, !bid.isEmpty {
+                        self.scanProgress = ScanProgress(stage: "正在同步清理该应用的子组件与容器残留…", discoveredCount: plan.items.count)
+                        let mgmt = ApplicationManagementService()
+                        if let extra = try? await mgmt.removeLeftoversForUninstalledApp(
+                            bundleIdentifier: bid,
+                            installedApps: self.apps,
+                            disposition: .moveToTrash
+                        ) {
+                            extraLeftoverCount = extra.removedItems.count
+                            extraLeftoverBytes = extra.freedBytes
+                        }
+                    }
                 }
             }
             self.message = result.status == .isolated ? "文件已移入恢复区 \(byteText(result.isolatedBytes))。" + (result.backedUpPreferenceCount > 0 ? "另有 \(result.backedUpPreferenceCount) 项设置已独立备份并清除，支持撤销；备份仍占用磁盘空间。" : "尚未释放磁盘空间。") + (self.retainedIssues.isEmpty ? "另有 \(self.retainedItems.count) 项保留，可查看原因。" : "仍有未确认范围未处理，请查看保留说明。") : "操作未完成：\(result.issue ?? "请在恢复区查看处理状态")"
@@ -638,7 +665,11 @@ final class SweepStore: ObservableObject {
             if result.status == .isolated {
                 self.report = self.report?.excluding(Set(plan.items.map(\.id)))
                 self.retainedItems = []; self.retainedIssues = []
-                self.completionNotice = "已将 \(plan.items.count) 项移入恢复区，可撤销"
+                if extraLeftoverCount > 0 {
+                    self.completionNotice = "已卸载并移入恢复区，同步清理 \(extraLeftoverCount) 项子组件与容器残留（\(byteText(extraLeftoverBytes))，已移至废纸篓）"
+                } else {
+                    self.completionNotice = "已将 \(plan.items.count) 项移入恢复区，可撤销"
+                }
                 self.message = ""; self.error = false
             } else { self.report = nil }
             self.selected.removeAll()

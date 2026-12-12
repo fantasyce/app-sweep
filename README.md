@@ -1,8 +1,12 @@
-# App Sweep 3.3.1
+# App Sweep 3.3.2
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.3.1
+## Highlights in v3.3.2
+
+- **Seamless Post-Uninstall Leftover Sweep（卸载时同步清理同应用子组件与容器残留）**: When uninstalling an app with "同时清理用户数据" enabled, App Sweep now automatically sweeps that app's remaining exclusive child-component caches, preferences, HTTPStorages, and TeamID-prefixed Group Containers right inside the same uninstall flow (moved safely to Trash), eliminating the need to run a separate global orphan scan afterward.
+- **Window Focus Preservation After Admin Prompt**: Immediately brings the App Sweep window back to the foreground after the macOS Touch ID / Admin Password dialog completes so the app never disappears behind other windows.
+- **Live Uninstall Progress & Elapsed Timer**: Displays an explicit stage message and live elapsed timer while fingerprinting and moving large application bundles into the Recovery vault.
 
 - **Interactive Admin Prompt Reliability**: Fixed `"子进程参数无效"` when invoking macOS native Touch ID / Admin Password authorization for `/Library` helper removal by running interactive `osascript` via `Foundation.Process` outside `BoundedProcess`'s 30s background-probe timeout cap.
 - **Cleaner Status Banner & Details Popover**: Only shows `"查看说明"` when there are retained items/issues or long messages, sizes the popover dynamically instead of leaving empty vertical space, and adds a quick dismiss button.

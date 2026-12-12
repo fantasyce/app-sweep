@@ -207,5 +207,27 @@ final class ApplicationLeftoverScannerTests: XCTestCase {
         XCTAssertEqual(status, 0)
         XCTAssertEqual(text.trimmingCharacters(in: .whitespacesAndNewlines), "ok")
     }
+
+    func testTargetedPostUninstallLeftoverCleanupOnlyTouchesTargetApp() async throws {
+        let f = try NativeAcceptanceTests.NativeFixture(); defer { try? f.clean() }
+        let fm = FileManager.default
+        let targetGroup = f.home + "/Library/Group Containers/S8EX82NJP6.com.demo.TargetApp"
+        let targetChildCache = f.home + "/Library/Caches/com.demo.TargetApp.Helper"
+        let unrelatedCache = f.home + "/Library/Caches/com.demo.OtherUninstalledApp"
+        for dir in [targetGroup, targetChildCache, unrelatedCache] {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try Data(repeating: 0x55, count: 8192).write(to: URL(fileURLWithPath: dir + "/data.bin"))
+        }
+        let service = ApplicationManagementService(policy: SafetyPolicy(home: f.home, acceptedPlatform: true))
+        let res = try await service.removeLeftoversForUninstalledApp(
+            bundleIdentifier: "com.demo.TargetApp",
+            installedApps: [],
+            disposition: .directDelete
+        )
+        XCTAssertEqual(res.removedItems.count, 2)
+        XCTAssertFalse(fm.fileExists(atPath: targetGroup))
+        XCTAssertFalse(fm.fileExists(atPath: targetChildCache))
+        XCTAssertTrue(fm.fileExists(atPath: unrelatedCache), "Unrelated app leftovers must remain untouched")
+    }
 }
 #endif
