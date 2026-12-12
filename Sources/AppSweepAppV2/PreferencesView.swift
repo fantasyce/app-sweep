@@ -13,7 +13,7 @@ struct PreferencesView: View {
     private var palette: PaperPalette { PaperPalette(scheme: scheme) }
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.3"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.4"
     }
 
     private var buildNumber: String {

@@ -36,10 +36,10 @@ struct AppSweepCommand {
             print(try NativePreferenceExport.encodedDomain(args[1]))
         #endif
         case "--version", "version":
-            print("App Sweep 3.3.3")
+            print("App Sweep 3.3.4")
         case "help", "--help":
             print("""
-            App Sweep 3.3.3 — 原生 macOS 安全清理、空间分析与维护套件
+            App Sweep 3.3.4 — 原生 macOS 安全清理、空间分析与维护套件
 
             常用快捷命令（默认人类可读输出，追加 --json 可输出 JSON）：
               clean [--dry-run] [--yes] [--trash]        智能扫描并直接释放缓存、日志、通讯/开发与 AI 缓存
@@ -81,6 +81,10 @@ struct AppSweepCommand {
             if dryRun {
                 if jsonMode { try emit(items); return }
                 print("App Sweep 清理预览（--dry-run，未删除任何文件）")
+                if items.isEmpty {
+                    print("未发现推荐可清理垃圾，无需操作。")
+                    return
+                }
                 print("共发现 \(items.count) 项推荐可清理垃圾，总计 \(humanBytes(totalBytes))：\n")
                 for item in items.sorted(by: { $0.bytes > $1.bytes }).prefix(30) {
                     let label = item.displayName ?? URL(fileURLWithPath: item.path).lastPathComponent
@@ -119,6 +123,10 @@ struct AppSweepCommand {
             if dryRun {
                 if jsonMode { try emit(targets); return }
                 print("App Sweep 项目产物预览（闲置 >= \(days) 天，未删除任何文件）")
+                if targets.isEmpty {
+                    print("未发现满足条件的项目构建产物，无需操作。")
+                    return
+                }
                 print("共发现 \(targets.count) 个可重建产物目录，总计 \(humanBytes(total))：\n")
                 for item in targets.prefix(30) {
                     print("  \(humanBytes(item.bytes).padding(toLength: 10, withPad: " ", startingAt: 0))  \(item.projectName)/\(item.artifactName)  (\(item.kind) · 闲置 \(item.inactiveDays) 天)")

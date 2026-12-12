@@ -46,15 +46,15 @@ public actor ExtensionsManager {
         var items: [SystemExtensionItem] = []
 
         items += scanChromiumExtensions(home: home, homeDev: homeDev)
-        items += scanBundlePlugins(dir: home + "/Library/QuickLook", kind: .quickLook, host: "用户目录", userOwned: true, homeDev: homeDev)
-        items += scanBundlePlugins(dir: "/Library/QuickLook", kind: .quickLook, host: "系统目录", userOwned: false, homeDev: homeDev)
-        items += scanBundlePlugins(dir: home + "/Library/Spotlight", kind: .spotlight, host: "用户目录", userOwned: true, homeDev: homeDev)
-        items += scanBundlePlugins(dir: "/Library/Spotlight", kind: .spotlight, host: "系统目录", userOwned: false, homeDev: homeDev)
-        items += scanBundlePlugins(dir: home + "/Library/PreferencePanes", kind: .preferencePane, host: "用户目录", userOwned: true, homeDev: homeDev)
-        items += scanBundlePlugins(dir: "/Library/PreferencePanes", kind: .preferencePane, host: "系统目录", userOwned: false, homeDev: homeDev)
-        items += scanBundlePlugins(dir: home + "/Library/Internet Plug-Ins", kind: .audioInternetPlugin, host: "用户目录", userOwned: true, homeDev: homeDev)
-        items += scanBundlePlugins(dir: home + "/Library/Audio/Plug-Ins/Components", kind: .audioInternetPlugin, host: "Audio Units", userOwned: true, homeDev: homeDev)
-        items += scanBundlePlugins(dir: home + "/Library/Audio/Plug-Ins/VST3", kind: .audioInternetPlugin, host: "VST3", userOwned: true, homeDev: homeDev)
+        items += scanBundlePlugins(dir: home + "/Library/QuickLook", kind: .quickLook, host: "用户目录", userOwned: true, homeDev: homeDev, requiredExtensions: ["qlgenerator"])
+        items += scanBundlePlugins(dir: "/Library/QuickLook", kind: .quickLook, host: "系统目录", userOwned: false, homeDev: homeDev, requiredExtensions: ["qlgenerator"])
+        items += scanBundlePlugins(dir: home + "/Library/Spotlight", kind: .spotlight, host: "用户目录", userOwned: true, homeDev: homeDev, requiredExtensions: ["mdimporter"])
+        items += scanBundlePlugins(dir: "/Library/Spotlight", kind: .spotlight, host: "系统目录", userOwned: false, homeDev: homeDev, requiredExtensions: ["mdimporter"])
+        items += scanBundlePlugins(dir: home + "/Library/PreferencePanes", kind: .preferencePane, host: "用户目录", userOwned: true, homeDev: homeDev, requiredExtensions: ["prefpane"])
+        items += scanBundlePlugins(dir: "/Library/PreferencePanes", kind: .preferencePane, host: "系统目录", userOwned: false, homeDev: homeDev, requiredExtensions: ["prefpane"])
+        items += scanBundlePlugins(dir: home + "/Library/Internet Plug-Ins", kind: .audioInternetPlugin, host: "用户目录", userOwned: true, homeDev: homeDev, requiredExtensions: ["plugin", "webplugin", "bundle"])
+        items += scanBundlePlugins(dir: home + "/Library/Audio/Plug-Ins/Components", kind: .audioInternetPlugin, host: "Audio Units", userOwned: true, homeDev: homeDev, requiredExtensions: ["component"])
+        items += scanBundlePlugins(dir: home + "/Library/Audio/Plug-Ins/VST3", kind: .audioInternetPlugin, host: "VST3", userOwned: true, homeDev: homeDev, requiredExtensions: ["vst3"])
         items += scanPlugInKitExtensions()
 
         return items.sorted {
@@ -169,11 +169,13 @@ public actor ExtensionsManager {
         return value
     }
 
-    private func scanBundlePlugins(dir: String, kind: SystemExtensionKind, host: String, userOwned: Bool, homeDev: UInt64) -> [SystemExtensionItem] {
+    private func scanBundlePlugins(dir: String, kind: SystemExtensionKind, host: String, userOwned: Bool, homeDev: UInt64, requiredExtensions: Set<String>) -> [SystemExtensionItem] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
         var results: [SystemExtensionItem] = []
         for entry in entries.sorted() where !entry.hasPrefix(".") {
+            let ext = URL(fileURLWithPath: entry).pathExtension.lowercased()
+            guard requiredExtensions.contains(ext) else { continue }
             let path = dir + "/" + entry
             let plistPath = path + "/Contents/Info.plist"
             var name = URL(fileURLWithPath: entry).deletingPathExtension().lastPathComponent

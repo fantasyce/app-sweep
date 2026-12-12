@@ -1,8 +1,12 @@
-# App Sweep 3.3.3
+# App Sweep 3.3.4
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.3.3
+## Highlights in v3.3.4
+
+- **Accurate Extensions Filtering**: Restricts Spotlight, QuickLook, PreferencePanes, and Audio/Internet plugin discovery to genuine bundle extensions (`.mdimporter`, `.qlgenerator`, `.prefPane`, `.component`, `.vst3`, `.plugin`), preventing cache files like `ExtensionsCache` from appearing as removable extensions.
+- **Reliable One-Shot CPU Telemetry**: Adds a normalized `getloadavg` fallback when kernel CPU tick counters have not yet advanced during short CLI `status` intervals, eliminating `0.0%` CPU readings under active load.
+- **Consistent CLI Empty-State Output**: `clean --dry-run` and `purge --dry-run` now print concise empty-state messages when zero items are found.
 
 - **Zero-Residue Orphan Leftover Detection（孤儿残留扫描补全 3 项盲区）**:
   - **Orphan LaunchAgents + Referenced Support Folders**: Detects orphaned `~/Library/LaunchAgents/*.plist` entries whose `AssociatedBundleIdentifiers` belong to an uninstalled app, and traces their `ProgramArguments` to remove exclusive `~/Library/Application Support/<AppFolder>` standalone updater directories.

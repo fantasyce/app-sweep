@@ -134,8 +134,17 @@ public actor SystemTelemetryMonitor {
         let dIdle = idle &- prev.idle
         let dNice = nice &- prev.nice
         let dTotal = dUser + dSys + dIdle + dNice
-        guard dTotal > 0 else { return 0 }
-        return min(100, max(0, Double(dUser + dSys + dNice) / Double(dTotal) * 100.0))
+        if dTotal > 0 {
+            return min(100, max(0, Double(dUser + dSys + dNice) / Double(dTotal) * 100.0))
+        }
+        // Fallback when kernel CPU tick counters have not advanced yet within a short CLI interval:
+        // estimate instantaneous load from 1-minute load average normalized by active CPU count.
+        var load: [Double] = [0, 0, 0]
+        let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        if getloadavg(&load, 1) > 0, load[0] > 0 {
+            return min(100, max(0, (load[0] / Double(cores)) * 100.0))
+        }
+        return 0
     }
 
     private func sampleNetwork(now: TimeInterval) -> (down: Double, up: Double) {
