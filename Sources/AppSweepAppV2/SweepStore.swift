@@ -268,7 +268,7 @@ final class SweepStore: ObservableObject {
     }
     var filteredApps: [ApplicationIdentity] {
         apps.filter { app in
-            (showRetainedApps || app.protectedReason == nil) &&
+            (showRetainedApps || app.isVisibleByDefaultInCatalog) &&
             (query.isEmpty || app.name.localizedCaseInsensitiveContains(query) || app.bundleIdentifier.localizedCaseInsensitiveContains(query))
         }
     }

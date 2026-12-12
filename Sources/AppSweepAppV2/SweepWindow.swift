@@ -65,7 +65,7 @@ struct SweepWindow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         Text("App Sweep").font(SketchFont.body(15.5, weight: .semibold)).foregroundColor(palette.ink)
-                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.1"))
+                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.2"))
                             .font(SketchFont.mono(10))
                             .foregroundColor(palette.secondary)
                     }
@@ -379,7 +379,7 @@ struct SweepWindow: View {
 
     private var visibleApplications: [ApplicationIdentity] {
         store.apps.filter { app in
-            (showRetainedApplications || app.protectedReason == nil) &&
+            (showRetainedApplications || app.isVisibleByDefaultInCatalog) &&
             (applicationSearch.isEmpty || app.name.localizedCaseInsensitiveContains(applicationSearch) ||
              app.bundleIdentifier.localizedCaseInsensitiveContains(applicationSearch) || app.path.localizedCaseInsensitiveContains(applicationSearch))
         }
@@ -521,7 +521,13 @@ struct SweepWindow: View {
                                 ApplicationIcon(path: app.path, size: 28)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(app.name).font(SketchFont.body(13, weight: selected ? .semibold : .medium)).foregroundColor(palette.ink).lineLimit(1).truncationMode(.middle)
-                                    if app.protectedReason != nil {
+                                    if app.requiresPrerequisiteReview {
+                                        if let info = store.enrichedApps[app.path], info.bytes > 0 {
+                                            Text("\(byteText(info.bytes)) · 含后台组件").font(SketchFont.mono(10.5)).foregroundColor(palette.secondary)
+                                        } else {
+                                            Text("含后台组件 · 需核对").font(SketchFont.body(11)).foregroundColor(palette.secondary)
+                                        }
+                                    } else if app.protectedReason != nil {
                                         Text("已保留 · 查看原因").font(SketchFont.body(11)).foregroundColor(palette.secondary)
                                     } else if let info = store.enrichedApps[app.path], info.bytes > 0 {
                                         Text(byteText(info.bytes)).font(SketchFont.mono(10.5)).foregroundColor(palette.secondary)

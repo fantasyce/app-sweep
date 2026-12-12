@@ -1,8 +1,11 @@
-# App Sweep 3.2.1
+# App Sweep 3.2.2
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.2.1
+## Highlights in v3.2.2
+
+- **Smarter Application Catalog & Helper Visibility（应用目录与后台组件可见性优化）**: Third-party applications installed in `/Applications` or `~/Applications` that declare `SMPrivilegedExecutables` or system extensions now remain visible in the default Uninstaller list with a clear `含后台组件` indicator so users can inspect them and run prerequisite verification, while nested helper/updater `.app` bundles under `~/Library/Application Support/` are classified as support components instead of masquerading as standalone apps.
+- **Expanded Orphan Leftovers Coverage（孤儿残留扫描增强）**: Prevents leftover helper `.app` bundles in `~/Library/` from masking uninstalled parent apps, and adds detection/cleanup for TeamID- and `group.`-prefixed `Group Containers`, `Application Scripts`, and `HTTPStorages/*.binarycookies`.
 
 - **Dedicated Preferences Page（独立偏好设置页面）**: Replaces the flat dropdown menu with a unified Nordic Studio card-based Preferences workspace (`⌘,`), organizing cleanup disposition, live multi-select menu-bar metrics, Full Disk Access status, ignore list, appearance, and Trash Sentinel into clean sections.
 - **Accurate Full Disk Access Readiness**: Treats user-level Full Disk Access as the sole readiness gate for everyday cleaning — eliminating false "restricted access" notices when the optional root system daemon is not installed, with zero boot auto-start.

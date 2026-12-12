@@ -47,5 +47,29 @@ final class ApplicationSelectionTests: XCTestCase {
         store.query = "first"
         XCTAssertNil(store.selectedApp)
     }
+    @MainActor
+    func testPrivilegedHelperAppInApplicationsStaysVisibleWhileLibrarySupportUpdaterIsHiddenByDefault() {
+        let mainApp = ApplicationIdentity(
+            path: "/Applications/CleanMyMac_5.app",
+            name: "CleanMyMac_5",
+            bundleIdentifier: "com.macpaw.CleanMyMac5",
+            signed: true,
+            protectedReason: AppInspector.privilegedHelperProtectionReason
+        )
+        let libraryUpdater = ApplicationIdentity(
+            path: "/Users/alice/Library/Application Support/CleanMyMac_5/CleanMyMac_5_Updater.app",
+            name: "CleanMyMac_5_Updater",
+            bundleIdentifier: "com.macpaw.CleanMyMac5.Updater",
+            signed: true,
+            protectedReason: AppInspector.librarySupportAppProtectionReason
+        )
+        let store = SweepStore()
+        store.apps = [mainApp, libraryUpdater]
+        XCTAssertEqual(store.filteredApps.map(\.path), [mainApp.path])
+        XCTAssertTrue(mainApp.requiresPrerequisiteReview)
+        XCTAssertFalse(libraryUpdater.requiresPrerequisiteReview)
+        store.showRetainedApps = true
+        XCTAssertEqual(store.filteredApps.map(\.path), [mainApp.path, libraryUpdater.path])
+    }
 }
 #endif

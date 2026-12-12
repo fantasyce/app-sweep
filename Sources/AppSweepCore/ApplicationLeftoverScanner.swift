@@ -106,8 +106,13 @@ public actor ApplicationManagementService {
             apps = (try? AppInspector.inventory(home: policy.home)) ?? []
         }
 
-        // Collect all installed bundle IDs + prefixes (including /System/Applications)
-        var knownIDs = Set(apps.map { $0.bundleIdentifier.lowercased() }.filter { !$0.isEmpty })
+        // Collect all installed bundle IDs + prefixes (including /System/Applications),
+        // excluding support/helper .app bundles left inside ~/Library (e.g. orphaned updaters
+        // under ~/Library/Application Support) so they cannot mask an uninstalled parent app.
+        let home = policy.home
+        let libraryRoot = home + "/Library"
+        let activeApps = apps.filter { !$0.path.isEmpty && !SafetyPolicy.contains(libraryRoot, $0.path) }
+        var knownIDs = Set(activeApps.map { $0.bundleIdentifier.lowercased() }.filter { !$0.isEmpty })
         for sysDir in ["/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities"] {
             if let names = try? FileManager.default.contentsOfDirectory(atPath: sysDir) {
                 for name in names where name.hasSuffix(".app") {
@@ -118,27 +123,29 @@ public actor ApplicationManagementService {
             }
         }
         // Also collect known app names (lowercased) to avoid false positives on vendor-named folders
-        let knownNames = Set(apps.map { $0.name.lowercased() })
+        let knownNames = Set(activeApps.map { $0.name.lowercased() })
 
         // Always protect core OS, runtime, toolchain, and vendor-shared namespaces
         let protectedPrefixes = [
             "com.apple.", "org.appsweep.", "com.fantasyce.appsweep",
-            "group.com.apple.", "com.google.keystone", "com.microsoft.autoupdate",
+            "group.com.apple.", "group.org.appsweep.", "group.com.fantasyce.appsweep",
+            "com.google.keystone", "com.microsoft.autoupdate",
             "org.swift.", "com.openai.codex", "com.anthropic."
         ]
 
-        let locations: [(relative: String, title: String, stripSuffix: String?)] = [
-            ("/Library/Application Support", "应用支持数据", nil),
-            ("/Library/Caches", "应用缓存", nil),
-            ("/Library/Preferences", "偏好设置", ".plist"),
-            ("/Library/Containers", "沙箱容器", nil),
-            ("/Library/Saved Application State", "窗口恢复状态", ".savedState"),
-            ("/Library/HTTPStorages", "网络存储", nil),
-            ("/Library/Logs", "应用日志", nil),
-            ("/Library/WebKit", "WebKit 数据", nil)
+        let locations: [(relative: String, title: String, stripSuffix: String?, optionalSuffix: String?, allowTeamOrGroupPrefix: Bool)] = [
+            ("/Library/Application Support", "应用支持数据", nil, nil, false),
+            ("/Library/Caches", "应用缓存", nil, nil, false),
+            ("/Library/Preferences", "偏好设置", ".plist", nil, false),
+            ("/Library/Containers", "沙箱容器", nil, nil, false),
+            ("/Library/Group Containers", "应用组容器", nil, nil, true),
+            ("/Library/Application Scripts", "应用脚本", nil, nil, true),
+            ("/Library/Saved Application State", "窗口恢复状态", ".savedState", nil, false),
+            ("/Library/HTTPStorages", "网络存储", nil, ".binarycookies", false),
+            ("/Library/Logs", "应用日志", nil, nil, false),
+            ("/Library/WebKit", "WebKit 数据", nil, nil, false)
         ]
 
-        let home = policy.home
         guard let homeDev = try? SafeDirectory(path: home).ownIdentity.device else { return [] }
         var grouped: [String: [OrphanLeftoverItem]] = [:]
 
@@ -148,13 +155,13 @@ public actor ApplicationManagementService {
             guard let listed = FastDirectoryReader.list(dir), listed.device == homeDev else { continue }
             for entry in listed.entries where entry.entry.device == homeDev && entry.entry.is_link == 0 {
                 let name = entry.name
-                if let suffix = loc.stripSuffix {
-                    guard name.hasSuffix(suffix) else { continue }
-                }
-                let rawID = loc.stripSuffix.map { String(name.dropLast($0.count)) } ?? name
+                guard let rawID = Self.extractOrphanBundleID(
+                    from: name,
+                    requiredSuffix: loc.stripSuffix,
+                    optionalSuffix: loc.optionalSuffix,
+                    allowTeamOrGroupPrefix: loc.allowTeamOrGroupPrefix
+                ) else { continue }
                 let lowerID = rawID.lowercased()
-                // Only match well-formed reverse-DNS bundle identifiers (at least 3 dot segments, known TLD prefix)
-                guard Self.looksLikeThirdPartyBundleID(lowerID) else { continue }
                 if protectedPrefixes.contains(where: { lowerID.hasPrefix($0) }) { continue }
                 // Skip if exact ID or parent/child bundle ID is installed
                 if knownIDs.contains(lowerID) { continue }
@@ -197,6 +204,8 @@ public actor ApplicationManagementService {
             home + "/Library/Caches",
             home + "/Library/Preferences",
             home + "/Library/Containers",
+            home + "/Library/Group Containers",
+            home + "/Library/Application Scripts",
             home + "/Library/Saved Application State",
             home + "/Library/HTTPStorages",
             home + "/Library/Logs",
@@ -294,6 +303,33 @@ public actor ApplicationManagementService {
     }
 
     // MARK: - Helpers
+
+    static func extractOrphanBundleID(
+        from entryName: String,
+        requiredSuffix: String?,
+        optionalSuffix: String?,
+        allowTeamOrGroupPrefix: Bool
+    ) -> String? {
+        var candidate = entryName
+        if let requiredSuffix {
+            guard candidate.hasSuffix(requiredSuffix) else { return nil }
+            candidate = String(candidate.dropLast(requiredSuffix.count))
+        } else if let optionalSuffix, candidate.hasSuffix(optionalSuffix) {
+            candidate = String(candidate.dropLast(optionalSuffix.count))
+        }
+        if allowTeamOrGroupPrefix {
+            if candidate.lowercased().hasPrefix("group.") {
+                candidate = String(candidate.dropFirst("group.".count))
+            } else if let dot = candidate.firstIndex(of: ".") {
+                let prefix = candidate[..<dot]
+                if prefix.count == 10 && prefix.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) {
+                    candidate = String(candidate[candidate.index(after: dot)...])
+                }
+            }
+        }
+        guard looksLikeThirdPartyBundleID(candidate.lowercased()) else { return nil }
+        return candidate
+    }
 
     static func looksLikeThirdPartyBundleID(_ value: String) -> Bool {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)

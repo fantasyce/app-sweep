@@ -89,10 +89,12 @@ enum AppInspector {
         let signed = verifySignature && signatureMatches(path: path, identifier: identifier)
         return ApplicationIdentity(path: path, name: name, bundleIdentifier: identifier, signed: signed, protectedReason: protection(identifier: identifier, info: info, path: path))
     }
+    static let privilegedHelperProtectionReason = "声明了辅助组件或包含系统扩展，需在卸载明细中核对依赖"
+    static let librarySupportAppProtectionReason = "位于资源库支持目录的辅助应用，仅用于归属核对"
     static func protection(identifier: String, info: [String: Any], path: String, considerPrivilegedDeclaration: Bool = true, protectAppleIdentity: Bool = true) -> String? {
         if protectAppleIdentity && identifier.lowercased().hasPrefix("com.apple.") { return "Apple 应用始终保留" }
         if identifier == "org.appsweep.app" || identifier == "com.fantasyce.appsweep" || identifier.lowercased().contains("app-sweep") || identifier.lowercased().contains("appsweep") { return "App Sweep 自身始终保留" }
-        if (considerPrivilegedDeclaration && info["SMPrivilegedExecutables"] != nil) || FileManager.default.fileExists(atPath: path + "/Contents/Library/SystemExtensions") { return "声明了辅助组件或包含系统扩展，需在卸载明细中核对依赖" }
+        if (considerPrivilegedDeclaration && info["SMPrivilegedExecutables"] != nil) || FileManager.default.fileExists(atPath: path + "/Contents/Library/SystemExtensions") { return privilegedHelperProtectionReason }
         return nil
     }
     /// Scoped read-only discovery signature context used ONLY inside `Scanner.junkWithinDeadline`.
@@ -281,7 +283,11 @@ enum AppInspector {
             do {
                 guard try SafeFilesystem.presence(path) else { continue }
                 if path != selectedApplication, try applicationNamespaceStorage(path, home: home) { continue }
-                let app = try inspect(path, verifySignature: false)
+                let inspected = try inspect(path, verifySignature: false)
+                let inLibrarySupport = path != selectedApplication && SafetyPolicy.contains(home + "/Library", path)
+                let app = inLibrarySupport
+                    ? ApplicationIdentity(path: inspected.path, name: inspected.name, bundleIdentifier: inspected.bundleIdentifier, signed: inspected.signed, protectedReason: inspected.protectedReason ?? librarySupportAppProtectionReason)
+                    : inspected
                 result.append(app)
                 roots.append((try metadata(path, component: false).1, path))
             } catch is CancellationError { throw CancellationError() }

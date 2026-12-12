@@ -430,6 +430,21 @@ public struct ApplicationIdentity: Sendable, Identifiable, Equatable {
     public let bundleIdentifier: String
     public let signed: Bool
     public let protectedReason: String?
+    /// True when the application is a third-party app declaring privileged helpers or system
+    /// extensions whose dependencies should be reviewed inside its uninstall detail view.
+    public var requiresPrerequisiteReview: Bool {
+        protectedReason == AppInspector.privilegedHelperProtectionReason
+    }
+    /// Controls default visibility in the Uninstaller catalog before enabling "show retained apps".
+    /// Standard-location third-party apps that only require privileged-helper dependency review
+    /// stay visible so users can inspect them and run prerequisite verification, while Apple/system
+    /// apps, App Sweep itself, embedded components, and Library support helpers stay hidden by default.
+    public var isVisibleByDefaultInCatalog: Bool {
+        if protectedReason == nil { return true }
+        guard requiresPrerequisiteReview, !path.isEmpty else { return false }
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        return parent == "/Applications" || (parent.hasPrefix("/Users/") && parent.hasSuffix("/Applications") && parent.split(separator: "/").count == 3)
+    }
     // In-process discovery evidence only; never serialized or used to authorize
     // a move. Unusual installation nodes retain their physical metadata owner.
     var attributionMetadataPath: String? = nil

@@ -278,6 +278,33 @@ import Darwin
     try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0).write(to: URL(fileURLWithPath: installedCopy + "/Contents/Info.plist"))
     try check(TrashSentinelMonitor.inspectTrashedApp(at: trashedApp, policy: policy) == nil, "TrashSentinel must suppress alert when another copy of app is still installed")
     print("PASS [v3-10] ExtensionsManager & TrashSentinelMonitor (including duplicate-install guard) verified")
+
+    // 11. v3.2.2 Privileged helper visibility, Library support updater classification & Group Containers orphan detection
+    let supportUpdater = f.home + "/Library/Application Support/CleanMyMac_5/CleanMyMac_5_Updater.app"
+    try fm.createDirectory(atPath: supportUpdater + "/Contents", withIntermediateDirectories: true)
+    let updaterPlist: [String: Any] = ["CFBundleIdentifier": "com.macpaw.CleanMyMac5.Updater", "CFBundleName": "CleanMyMac_5_Updater", "CFBundleExecutable": "CleanMyMac_5_Updater"]
+    try PropertyListSerialization.data(fromPropertyList: updaterPlist, format: .xml, options: 0).write(to: URL(fileURLWithPath: supportUpdater + "/Contents/Info.plist"))
+    let invWithUpdater = try AppInspector.inventorySnapshot(home: f.home, registryLookup: { _ in [] }, indexLookup: { _ in [supportUpdater] })
+    let foundUpdater = try checkUnwrap(invWithUpdater.applications.first { $0.path == supportUpdater }, "Support updater must still be indexed for ownership safety")
+    try check(foundUpdater.protectedReason == AppInspector.librarySupportAppProtectionReason && !foundUpdater.isVisibleByDefaultInCatalog, "Support updater in ~/Library must be hidden by default")
+
+    let privApp = ApplicationIdentity(path: "/Applications/CleanMyMac_5.app", name: "CleanMyMac_5", bundleIdentifier: "com.macpaw.CleanMyMac5", signed: true, protectedReason: AppInspector.privilegedHelperProtectionReason)
+    try check(privApp.requiresPrerequisiteReview && privApp.isVisibleByDefaultInCatalog, "Standard /Applications app with privileged helper must stay visible by default")
+
+    let orphanGroup = f.home + "/Library/Group Containers/S8EX82NJP6.com.macpaw.CleanMyMac5"
+    let orphanCookies = f.home + "/Library/HTTPStorages/com.macpaw.CleanMyMac5.binarycookies"
+    try fm.createDirectory(atPath: orphanGroup, withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: f.home + "/Library/HTTPStorages", withIntermediateDirectories: true)
+    try Data(repeating: 0x33, count: 16 * 1024).write(to: URL(fileURLWithPath: orphanGroup + "/store.db"))
+    try Data(repeating: 0x44, count: 8 * 1024).write(to: URL(fileURLWithPath: orphanCookies))
+    let appMgmt = ApplicationManagementService(policy: policy)
+    let orphanGroups = try await appMgmt.scanOrphanLeftovers(installedApps: [foundUpdater])
+    let macpawOrphan = try checkUnwrap(orphanGroups.first { $0.bundleIdentifier == "com.macpaw.CleanMyMac5" }, "Leftover updater in ~/Library must not mask uninstalled parent app orphans")
+    let orphanPaths = Set(macpawOrphan.items.map(\.path))
+    try check(orphanPaths.contains(orphanGroup) && orphanPaths.contains(orphanCookies), "Orphan scanner must detect TeamID-prefixed Group Containers and .binarycookies")
+    let orphanGroupsWithMain = try await appMgmt.scanOrphanLeftovers(installedApps: [privApp, foundUpdater])
+    try check(!orphanGroupsWithMain.contains { $0.bundleIdentifier == "com.macpaw.CleanMyMac5" }, "Installed parent app must suppress its own Group Containers from orphan list")
+    print("PASS [v3-11] Privileged helper catalog visibility, Library support updater guard & Group Containers/binarycookies orphan detection verified")
 }
 
 private func checkUnwrap<T>(_ value: T?, _ message: String) throws -> T {
