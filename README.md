@@ -1,8 +1,13 @@
-# App Sweep 3.3.2
+# App Sweep 3.3.3
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.3.2
+## Highlights in v3.3.3
+
+- **Zero-Residue Orphan Leftover Detection（孤儿残留扫描补全 3 项盲区）**:
+  - **Orphan LaunchAgents + Referenced Support Folders**: Detects orphaned `~/Library/LaunchAgents/*.plist` entries whose `AssociatedBundleIdentifiers` belong to an uninstalled app, and traces their `ProgramArguments` to remove exclusive `~/Library/Application Support/<AppFolder>` standalone updater directories.
+  - **Empty Leftover Directory Cleanup**: No longer skips `0 B` empty leftover folders in `Application Scripts`, `Caches`, and related Library locations.
+  - **Eliminated Generic Component Name Collisions**: Embedded helpers named `Updater`, `Helper`, `Agent`, etc. inside other apps no longer falsely mask uninstalled `*.Updater` / `*.Helper` leftovers.
 
 - **Seamless Post-Uninstall Leftover Sweep（卸载时同步清理同应用子组件与容器残留）**: When uninstalling an app with "同时清理用户数据" enabled, App Sweep now automatically sweeps that app's remaining exclusive child-component caches, preferences, HTTPStorages, and TeamID-prefixed Group Containers right inside the same uninstall flow (moved safely to Trash), eliminating the need to run a separate global orphan scan afterward.
 - **Window Focus Preservation After Admin Prompt**: Immediately brings the App Sweep window back to the foreground after the macOS Touch ID / Admin Password dialog completes so the app never disappears behind other windows.

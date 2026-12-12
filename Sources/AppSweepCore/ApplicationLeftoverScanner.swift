@@ -142,8 +142,15 @@ public actor ApplicationManagementService {
                 }
             }
         }
-        // Also collect known app names (lowercased) to avoid false positives on vendor-named folders
-        let knownNames = Set(activeApps.map { $0.name.lowercased() })
+        // Also collect known top-level app names (lowercased), excluding embedded components
+        // inside another .app bundle so generic helpers like "Updater.app" never suppress orphans.
+        let topLevelApps = activeApps.filter { !$0.path.contains(".app/") }
+        let knownNames = Set(topLevelApps.map { $0.name.lowercased() })
+        let genericComponentSegments: Set<String> = [
+            "updater", "helper", "agent", "menu", "daemon", "service", "launcher",
+            "extension", "cli", "helpertool", "renderer", "plugin", "monitor",
+            "notifier", "sync", "widget", "client", "worker", "crashpad", "autoupdate"
+        ]
 
         // Always protect core OS, runtime, toolchain, and vendor-shared namespaces
         let protectedPrefixes = [
@@ -168,6 +175,20 @@ public actor ApplicationManagementService {
 
         guard let homeDev = try? SafeDirectory(path: home).ownIdentity.device else { return [] }
         var grouped: [String: [OrphanLeftoverItem]] = [:]
+        var seenPaths = Set<String>()
+
+        func isKnownInstalled(_ lowerID: String) -> Bool {
+            if protectedPrefixes.contains(where: { lowerID.hasPrefix($0) }) { return true }
+            if knownIDs.contains(lowerID) { return true }
+            if knownIDs.contains(where: { lowerID.hasPrefix($0 + ".") || $0.hasPrefix(lowerID + ".") }) { return true }
+            if let lastSeg = lowerID.split(separator: ".").last.map(String.init),
+               lastSeg.count >= 4,
+               !genericComponentSegments.contains(lastSeg),
+               knownNames.contains(where: { $0.replacingOccurrences(of: " ", with: "") == lastSeg }) {
+                return true
+            }
+            return false
+        }
 
         for loc in locations {
             try Task.checkCancellation()
@@ -182,25 +203,84 @@ public actor ApplicationManagementService {
                     allowTeamOrGroupPrefix: loc.allowTeamOrGroupPrefix
                 ) else { continue }
                 let lowerID = rawID.lowercased()
-                if protectedPrefixes.contains(where: { lowerID.hasPrefix($0) }) { continue }
-                // Skip if exact ID or parent/child bundle ID is installed
-                if knownIDs.contains(lowerID) { continue }
-                if knownIDs.contains(where: { lowerID.hasPrefix($0 + ".") || $0.hasPrefix(lowerID + ".") }) { continue }
-                // Skip if the last segment matches a currently installed app's display name
-                if let lastSeg = lowerID.split(separator: ".").last.map(String.init),
-                   lastSeg.count >= 4, knownNames.contains(where: { $0.replacingOccurrences(of: " ", with: "") == lastSeg }) {
-                    continue
-                }
+                if isKnownInstalled(lowerID) { continue }
                 let fullPath = dir + "/" + name
                 if policy.protectedDenial(fullPath) != nil { continue }
+                guard seenPaths.insert(fullPath).inserted else { continue }
                 let bytes = DiskTreeScanner.quickPhysicalSize(path: fullPath, rootDevice: homeDev)
-                guard bytes > 0 else { continue }
                 grouped[rawID, default: []].append(OrphanLeftoverItem(
                     id: UUID(),
                     path: fullPath,
                     locationTitle: loc.title,
                     bytes: bytes
                 ))
+            }
+        }
+
+        // Scan ~/Library/LaunchAgents for orphaned user agents whose AssociatedBundleIdentifiers
+        // (or reverse-DNS Label) belong to an uninstalled app, and trace their ProgramArguments
+        // to exclusive ~/Library/Application Support/<AppFolder> directories (e.g. standalone updaters).
+        let launchAgentsDir = home + "/Library/LaunchAgents"
+        let sharedSupportVendors: Set<String> = [
+            "apple", "app sweep", "google", "microsoft", "mozilla", "adobe", "jetbrains",
+            "icloud", "crashreporter", "knowledge", "callhistorydb", "dock", "syncservices"
+        ]
+        if let listedAgents = FastDirectoryReader.list(launchAgentsDir), listedAgents.device == homeDev {
+            for entry in listedAgents.entries where entry.entry.device == homeDev && entry.entry.is_link == 0 && entry.name.hasSuffix(".plist") {
+                try Task.checkCancellation()
+                let plistPath = launchAgentsDir + "/" + entry.name
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+                      let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else { continue }
+                let associatedIDs: [String] = {
+                    if let s = dict["AssociatedBundleIdentifiers"] as? String { return [s] }
+                    if let arr = dict["AssociatedBundleIdentifiers"] as? [String] { return arr }
+                    return []
+                }()
+                let labelID = (dict["Label"] as? String) ?? String(entry.name.dropLast(6))
+                let ownerID = associatedIDs.first(where: { Self.looksLikeThirdPartyBundleID($0.lowercased()) })
+                    ?? (Self.looksLikeThirdPartyBundleID(labelID.lowercased()) ? labelID : nil)
+                guard let ownerID else { continue }
+                let lowerOwner = ownerID.lowercased()
+                guard !isKnownInstalled(lowerOwner) else { continue }
+                // Check ProgramArguments / Program: only treat as orphan if target is absent OR lives inside ~/Library/Application Support
+                let program: String? = {
+                    if let args = dict["ProgramArguments"] as? [String], let first = args.first { return first }
+                    return dict["Program"] as? String
+                }()
+                let supportPrefix = home + "/Library/Application Support/"
+                let pointsIntoSupport = program?.hasPrefix(supportPrefix) == true
+                let programExists = program.map { FileManager.default.fileExists(atPath: $0) } ?? false
+                // If the LaunchAgent points to an existing binary outside ~/Library/Application Support (e.g. /usr/local/bin), keep it.
+                if programExists && !pointsIntoSupport { continue }
+
+                if seenPaths.insert(plistPath).inserted {
+                    let bytes = DiskTreeScanner.quickPhysicalSize(path: plistPath, rootDevice: homeDev)
+                    grouped[ownerID, default: []].append(OrphanLeftoverItem(
+                        id: UUID(),
+                        path: plistPath,
+                        locationTitle: "孤儿后台启动项",
+                        bytes: bytes
+                    ))
+                }
+                if let program, pointsIntoSupport {
+                    let rel = String(program.dropFirst(supportPrefix.count))
+                    if let topFolder = rel.split(separator: "/").first.map(String.init),
+                       !topFolder.isEmpty,
+                       !sharedSupportVendors.contains(topFolder.lowercased()) {
+                        let supportFolder = supportPrefix + topFolder
+                        if policy.protectedDenial(supportFolder) == nil,
+                           FileManager.default.fileExists(atPath: supportFolder),
+                           seenPaths.insert(supportFolder).inserted {
+                            let bytes = DiskTreeScanner.quickPhysicalSize(path: supportFolder, rootDevice: homeDev)
+                            grouped[ownerID, default: []].append(OrphanLeftoverItem(
+                                id: UUID(),
+                                path: supportFolder,
+                                locationTitle: "关联支持目录",
+                                bytes: bytes
+                            ))
+                        }
+                    }
+                }
             }
         }
 
@@ -212,7 +292,6 @@ public actor ApplicationManagementService {
                 items: items.sorted { $0.bytes > $1.bytes }
             )
         }
-        .filter { $0.totalBytes >= 4096 }
         .sorted { $0.totalBytes > $1.totalBytes }
     }
 
@@ -229,7 +308,8 @@ public actor ApplicationManagementService {
             home + "/Library/Saved Application State",
             home + "/Library/HTTPStorages",
             home + "/Library/Logs",
-            home + "/Library/WebKit"
+            home + "/Library/WebKit",
+            home + "/Library/LaunchAgents"
         ]
         var removed: [Candidate] = []
         var failed: [DirectCleanupFailure] = []
@@ -252,6 +332,11 @@ public actor ApplicationManagementService {
                 }
                 let bytes = DiskTreeScanner.quickPhysicalSize(path: path, rootDevice: id.device)
                 let url = URL(fileURLWithPath: path)
+                #if os(macOS)
+                if parentPath == home + "/Library/LaunchAgents" && leaf.hasSuffix(".plist") {
+                    _ = try? BoundedProcess.capture("/bin/launchctl", arguments: ["bootout", "gui/\(getuid())", path], timeout: 3, mergeStderr: true)
+                }
+                #endif
                 if disposition == .moveToTrash {
                     #if os(macOS)
                     try FileManager.default.trashItem(at: url, resultingItemURL: nil)

@@ -229,5 +229,64 @@ final class ApplicationLeftoverScannerTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: targetChildCache))
         XCTAssertTrue(fm.fileExists(atPath: unrelatedCache), "Unrelated app leftovers must remain untouched")
     }
+
+    func testOrphanScannerCoversEmptyDirsGenericUpdaterSuffixAndLaunchAgentSupportFolder() async throws {
+        let f = try NativeAcceptanceTests.NativeFixture(); defer { try? f.clean() }
+        let fm = FileManager.default
+
+        // 1. 0-byte empty directories in Application Scripts & Caches
+        let emptyScriptDir = f.home + "/Library/Application Scripts/S8EX82NJP6.com.macpaw.CleanMyMac5"
+        let emptyCacheDir = f.home + "/Library/Caches/com.macpaw.CleanMyMac5"
+        try fm.createDirectory(atPath: emptyScriptDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: emptyCacheDir, withIntermediateDirectories: true)
+
+        // 2. HTTPStorages ending in generic ".Updater" while another app has an embedded "Updater.app"
+        let updaterHTTP = f.home + "/Library/HTTPStorages/com.macpaw.CleanMyMac5.Updater"
+        try fm.createDirectory(atPath: updaterHTTP, withIntermediateDirectories: true)
+        try Data(repeating: 0x22, count: 4096).write(to: URL(fileURLWithPath: updaterHTTP + "/http.db"))
+
+        // 3. Orphan LaunchAgent pointing to ~/Library/Application Support/CleanMyMac_5/CleanMyMac_5_Updater.app
+        let supportDir = f.home + "/Library/Application Support/CleanMyMac_5"
+        let updaterBin = supportDir + "/CleanMyMac_5_Updater.app/Contents/MacOS/CleanMyMac_5_Updater"
+        try fm.createDirectory(atPath: URL(fileURLWithPath: updaterBin).deletingLastPathComponent().path, withIntermediateDirectories: true)
+        try Data("bin".utf8).write(to: URL(fileURLWithPath: updaterBin))
+        let agentsDir = f.home + "/Library/LaunchAgents"
+        try fm.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
+        let agentPlistPath = agentsDir + "/com.macpaw.CleanMyMac5.Updater.plist"
+        let agentPlist: [String: Any] = [
+            "Label": "com.macpaw.CleanMyMac5.Updater",
+            "AssociatedBundleIdentifiers": "com.macpaw.CleanMyMac5",
+            "ProgramArguments": [updaterBin]
+        ]
+        try PropertyListSerialization.data(fromPropertyList: agentPlist, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: agentPlistPath))
+
+        let unrelatedEmbeddedUpdater = ApplicationIdentity(
+            path: "/Applications/SomeOtherApp.app/Contents/Helpers/Updater.app",
+            name: "Updater",
+            bundleIdentifier: "com.other.SomeApp.Updater",
+            signed: true,
+            protectedReason: nil
+        )
+        let service = ApplicationManagementService(policy: SafetyPolicy(home: f.home, acceptedPlatform: true))
+        let groups = try await service.scanOrphanLeftovers(installedApps: [unrelatedEmbeddedUpdater])
+        let allPaths = Set(groups.flatMap { $0.items.map(\.path) })
+        XCTAssertTrue(allPaths.contains(emptyScriptDir), "0-byte empty Application Scripts orphan must be detected")
+        XCTAssertTrue(allPaths.contains(emptyCacheDir), "0-byte empty Caches orphan must be detected")
+        XCTAssertTrue(allPaths.contains(updaterHTTP), "Generic .Updater suffix must not be masked by unrelated embedded Updater.app")
+        XCTAssertTrue(allPaths.contains(agentPlistPath), "Orphan LaunchAgent plist must be detected")
+        XCTAssertTrue(allPaths.contains(supportDir), "Support folder referenced by orphan LaunchAgent must be detected")
+
+        let res = try await service.removeLeftoversForUninstalledApp(
+            bundleIdentifier: "com.macpaw.CleanMyMac5",
+            installedApps: [unrelatedEmbeddedUpdater],
+            disposition: .directDelete
+        )
+        XCTAssertEqual(res.removedItems.count, 5)
+        XCTAssertFalse(fm.fileExists(atPath: supportDir))
+        XCTAssertFalse(fm.fileExists(atPath: agentPlistPath))
+        XCTAssertFalse(fm.fileExists(atPath: emptyScriptDir))
+        XCTAssertFalse(fm.fileExists(atPath: updaterHTTP))
+    }
 }
 #endif
