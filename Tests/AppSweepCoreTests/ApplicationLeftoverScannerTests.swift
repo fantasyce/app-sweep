@@ -146,5 +146,61 @@ final class ApplicationLeftoverScannerTests: XCTestCase {
             // expected
         }
     }
+
+    func testInstalledPrivilegedHelperInspectorDiscoveryAndLabelGuards() throws {
+        let f = try NativeAcceptanceTests.NativeFixture(); defer { try? f.clean() }
+        let fm = FileManager.default
+        let fakeLib = f.home + "/FakeSystemLibrary"
+        try fm.createDirectory(atPath: fakeLib + "/PrivilegedHelperTools", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: fakeLib + "/LaunchDaemons", withIntermediateDirectories: true)
+
+        let appDir = f.home + "/Applications/HelperDemo.app/Contents"
+        try fm.createDirectory(atPath: appDir, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "com.example.helperdemo",
+            "CFBundleName": "HelperDemo",
+            "CFBundleExecutable": "HelperDemo",
+            "SMPrivilegedExecutables": [
+                "com.example.helperdemo.Agent": "identifier \"com.example.helperdemo.Agent\""
+            ]
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: appDir + "/Info.plist"))
+        try Data("bin".utf8).write(to: URL(fileURLWithPath: fakeLib + "/PrivilegedHelperTools/com.example.helperdemo.Agent"))
+        try Data("plist".utf8).write(to: URL(fileURLWithPath: fakeLib + "/LaunchDaemons/com.example.helperdemo.Agent.plist"))
+
+        let helpers = InstalledPrivilegedHelperInspector.installedHelpers(
+            for: f.home + "/Applications/HelperDemo.app",
+            libraryRoot: fakeLib
+        )
+        XCTAssertEqual(helpers.count, 1)
+        XCTAssertEqual(helpers.first?.label, "com.example.helperdemo.Agent")
+        XCTAssertEqual(helpers.first?.existingPaths.count, 2)
+
+        // Shell script safety & allowlist checks
+        XCTAssertTrue(InstalledPrivilegedHelperInspector.isSafeRemovableLabel("com.macpaw.CleanMyMac5.Agent"))
+        XCTAssertFalse(InstalledPrivilegedHelperInspector.isSafeRemovableLabel("com.apple.system.helper"))
+        XCTAssertFalse(InstalledPrivilegedHelperInspector.isSafeRemovableLabel("org.appsweep.system-service"))
+        XCTAssertFalse(InstalledPrivilegedHelperInspector.isSafeRemovableLabel("com.bad;rm -rf /"))
+        XCTAssertFalse(InstalledPrivilegedHelperInspector.isSafeRemovableLabel("../etc/passwd"))
+        let script = try InstalledPrivilegedHelperInspector.removalShellScript(for: ["com.example.helperdemo.Agent"], libraryRoot: fakeLib)
+        XCTAssertTrue(script.contains("/bin/launchctl bootout system/com.example.helperdemo.Agent"))
+        XCTAssertTrue(script.contains("/bin/rm -f '\(fakeLib)/LaunchDaemons/com.example.helperdemo.Agent.plist' '\(fakeLib)/PrivilegedHelperTools/com.example.helperdemo.Agent'"))
+        XCTAssertThrowsError(try InstalledPrivilegedHelperInspector.removalShellScript(for: ["com.apple.foo"]))
+
+        // Verify disabled services override table is stripped while active services remain intact
+        let sampleLaunchctl = """
+            services = {
+                0 - com.example.active
+            }
+            disabled services = {
+                "com.macpaw.CleanMyMac5.Updater" => enabled
+                "com.macpaw.CleanMyMac5.HealthMonitor" => enabled
+            }
+        """
+        let stripped = ActivityInspector.stripDisabledOverrideBlock(sampleLaunchctl)
+        XCTAssertTrue(stripped.contains("com.example.active"))
+        XCTAssertFalse(stripped.contains("com.macpaw.CleanMyMac5"))
+    }
 }
 #endif

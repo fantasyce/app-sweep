@@ -94,6 +94,7 @@ final class SweepStore: ObservableObject {
     @Published var showRetainedApps = false { didSet { if showRetainedApps != oldValue { reconcileApplicationSelection() } } }
     @Published var selectedApp: String?
     @Published var runningProcessesForSelectedApp: [RunningApplicationProcess] = []
+    @Published var installedSystemHelpersForSelectedApp: [InstalledPrivilegedHelper] = []
     var applicationPickerRoot: URL?
     @Published var report: ScanReport?
     @Published var overview: CleanupOverview?
@@ -277,6 +278,7 @@ final class SweepStore: ObservableObject {
         guard let selectedApp, !filteredApps.contains(where: { $0.path == selectedApp }) else { return }
         self.selectedApp = nil
         self.runningProcessesForSelectedApp = []
+        self.installedSystemHelpersForSelectedApp = []
         report = nil; plan = nil; selected.removeAll(); includeUserData = false
     }
     var canReview: Bool {
@@ -394,13 +396,17 @@ final class SweepStore: ObservableObject {
                 try Task.checkCancellation()
                 let appID = self.apps.first(where: { $0.path == path })?.bundleIdentifier
                     ?? output.candidates.first(where: { $0.category == .application })?.bundleIdentifier
-                let running = await Task.detached(priority: .userInitiated) {
-                    ActivityInspector.runningProcesses(bundleID: appID, applicationPath: path)
+                let (running, helpers) = await Task.detached(priority: .userInitiated) {
+                    (
+                        ActivityInspector.runningProcesses(bundleID: appID, applicationPath: path),
+                        InstalledPrivilegedHelperInspector.installedHelpers(for: path)
+                    )
                 }.value
                 try Task.checkCancellation()
                 self.report = output
                 self.runningProcessesForSelectedApp = running
-                self.selected = output.recommendedSelectionIDs()
+                self.installedSystemHelpersForSelectedApp = helpers
+                self.selected = Self.defaultUninstallSelection(for: output, includeUserData: self.includeUserData)
                 self.error = !output.complete
                 // CandidateList presents incomplete discovery once, beside its results.
             } else if space == .junk {
@@ -458,11 +464,25 @@ final class SweepStore: ObservableObject {
         if enabled { selected.formUnion(ids) } else { selected.subtract(ids) }
         plan = nil; combinedReview = nil
     }
+    private static func defaultUninstallSelection(for report: ScanReport, includeUserData: Bool) -> Set<UUID> {
+        let selectable = report.selectableCandidates(includeUserData: includeUserData)
+        guard let appPath = report.applicationPath,
+              selectable.contains(where: { $0.path == appPath && $0.category == .application }) else {
+            return report.recommendedSelectionIDs()
+        }
+        return Set(selectable.map(\.id))
+    }
     func selectRecommended() {
         guard !busy, workspace != .recovery else { return }
-        selected = workspace == .junk ? (overview?.recommendedSelectionIDs() ?? []) : (report?.recommendedSelectionIDs() ?? [])
+        if workspace == .junk {
+            selected = overview?.recommendedSelectionIDs() ?? []
+        } else if let report {
+            selected = Self.defaultUninstallSelection(for: report, includeUserData: includeUserData)
+        } else {
+            selected = []
+        }
         plan = nil; combinedReview = nil
-        if selected.isEmpty { message = "这些项目需要手动选择；请先核对应用和缓存内容。"; error = false }
+        if selected.isEmpty { message = "当前应用存在未解除的占用或受保护项，请先查看上方提示。"; error = false }
     }
     func clearSelection() {
         guard !busy, workspace != .recovery else { return }
@@ -472,30 +492,74 @@ final class SweepStore: ObservableObject {
     var hasSystemUninstallPrerequisites: Bool {
         report?.candidates.contains { $0.category == .application && $0.ignoredReason == nil && ($0.retentionReason?.contains("安装了系统辅助组件") ?? false) } == true
     }
-    func stopSelectedAppProcessesAndRescan() {
+    func prepareSelectedAppForUninstall() {
         guard !busy, let path = selectedApp else { return }
         let appID = apps.first(where: { $0.path == path })?.bundleIdentifier
             ?? report?.candidates.first(where: { $0.category == .application })?.bundleIdentifier
             ?? ""
-        guard !appID.isEmpty else { return }
+        let helpersToRemove = installedSystemHelpersForSelectedApp
+        let hasRunning = !runningProcessesForSelectedApp.isEmpty
+        guard !appID.isEmpty, hasRunning || !helpersToRemove.isEmpty else { return }
         start(cancellable: false) {
-            let result = try await Task.detached(priority: .userInitiated) {
-                try await ActivityInspector.terminateProcesses(for: appID, applicationPath: path, force: true)
+            var terminatedCount = 0
+            var stoppedLabels: [String] = []
+            var remainingProcs: [RunningApplicationProcess] = []
+            if hasRunning {
+                let procResult = try await Task.detached(priority: .userInitiated) {
+                    try await ActivityInspector.terminateProcesses(for: appID, applicationPath: path, force: true)
+                }.value
+                terminatedCount = procResult.terminatedCount
+                stoppedLabels = procResult.stoppedLaunchdLabels
+                remainingProcs = procResult.remainingProcesses
+            }
+            var removedHelperLabels: [String] = []
+            var remainingHelpers = helpersToRemove
+            var cancelledAdmin = false
+            if !helpersToRemove.isEmpty {
+                let helperResult = try await Task.detached(priority: .userInitiated) {
+                    try await InstalledPrivilegedHelperInspector.removeHelpers(for: path, helpers: helpersToRemove)
+                }.value
+                removedHelperLabels = helperResult.removedLabels
+                remainingHelpers = helperResult.remainingHelpers
+                cancelledAdmin = helperResult.cancelledByUser
+            }
+            // Refresh processes and helpers after cleanup, then immediately re-scan uninstall report.
+            let (freshRunning, freshHelpers) = await Task.detached(priority: .userInitiated) {
+                (
+                    ActivityInspector.runningProcesses(bundleID: appID, applicationPath: path),
+                    InstalledPrivilegedHelperInspector.installedHelpers(for: path)
+                )
             }.value
-            self.runningProcessesForSelectedApp = result.remainingProcesses
+            self.runningProcessesForSelectedApp = freshRunning
+            self.installedSystemHelpersForSelectedApp = freshHelpers
             let output = try await self.engine.scanApplication(path)
             self.report = output
-            self.selected = output.recommendedSelectionIDs()
+            self.selected = Self.defaultUninstallSelection(for: output, includeUserData: self.includeUserData)
             self.error = !output.complete
-            if !result.remainingProcesses.isEmpty {
-                let names = result.remainingProcesses.map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
-                self.message = "已尝试关停进程，但仍有 \(result.remainingProcesses.count) 个进程在运行（\(names)），可能是系统级守护进程或需要管理员权限。"
-                self.error = true
-            } else if result.terminatedCount > 0 || !result.stoppedLaunchdLabels.isEmpty {
-                self.message = "已关停 \(result.terminatedCount) 个应用进程并重新核对卸载清单。"
+
+            if cancelledAdmin {
+                self.message = "已取消管理员授权，系统辅助组件未改动。"
                 self.error = false
+            } else if !remainingHelpers.isEmpty {
+                self.message = "仍有 \(remainingHelpers.count) 个系统辅助组件未能移除（\(remainingHelpers.map(\.label).joined(separator: "、"))）。"
+                self.error = true
+            } else if !remainingProcs.isEmpty && !freshRunning.isEmpty {
+                let names = freshRunning.map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
+                self.message = "仍有 \(freshRunning.count) 个进程在运行（\(names)），请手动退出后重新扫描。"
+                self.error = true
+            } else {
+                var notes: [String] = []
+                if terminatedCount > 0 || !stoppedLabels.isEmpty { notes.append("已关停 \(max(terminatedCount, stoppedLabels.count)) 个后台进程") }
+                if !removedHelperLabels.isEmpty { notes.append("已移除 \(removedHelperLabels.count) 个系统辅助组件") }
+                if !notes.isEmpty {
+                    self.message = notes.joined(separator: "，") + "，已解锁并自动选中可卸载项，可直接点击「核对卸载计划」。"
+                    self.error = false
+                }
             }
         }
+    }
+    func stopSelectedAppProcessesAndRescan() {
+        prepareSelectedAppForUninstall()
     }
     func closeUnusedDependencyReview() {
         if let pending = dependencyReview {

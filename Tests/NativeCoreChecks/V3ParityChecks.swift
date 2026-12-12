@@ -316,6 +316,26 @@ import Darwin
     do { _ = try await ActivityInspector.terminateProcesses(for: "com.apple.Finder", applicationPath: "/System/Library/CoreServices/Finder.app") } catch is SweepError { blockedApple = true }
     try check(blockedApple, "Must refuse terminating Apple system apps")
     print("PASS [v3-12] Duplicate app disambiguation labels & process-stop safety guards verified")
+
+    // 13. v3.3.0 On-demand privileged helper discovery & shell-safety guards
+    let fakeLib = f.home + "/FakeSystemLibrary"
+    try fm.createDirectory(atPath: fakeLib + "/PrivilegedHelperTools", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: fakeLib + "/LaunchDaemons", withIntermediateDirectories: true)
+    let helperApp = f.home + "/Applications/HelperDemo.app"
+    try fm.createDirectory(atPath: helperApp + "/Contents", withIntermediateDirectories: true)
+    let helperInfo: [String: Any] = [
+        "CFBundleIdentifier": "com.example.helperdemo",
+        "CFBundleName": "HelperDemo",
+        "CFBundleExecutable": "HelperDemo",
+        "SMPrivilegedExecutables": ["com.example.helperdemo.Agent": "identifier \"com.example.helperdemo.Agent\""]
+    ]
+    try PropertyListSerialization.data(fromPropertyList: helperInfo, format: .xml, options: 0).write(to: URL(fileURLWithPath: helperApp + "/Contents/Info.plist"))
+    try Data("bin".utf8).write(to: URL(fileURLWithPath: fakeLib + "/PrivilegedHelperTools/com.example.helperdemo.Agent"))
+    try Data("plist".utf8).write(to: URL(fileURLWithPath: fakeLib + "/LaunchDaemons/com.example.helperdemo.Agent.plist"))
+    let detectedHelpers = InstalledPrivilegedHelperInspector.installedHelpers(for: helperApp, libraryRoot: fakeLib)
+    try check(detectedHelpers.count == 1 && detectedHelpers[0].existingPaths.count == 2, "Must detect both PrivilegedHelperTools binary and LaunchDaemons plist")
+    try check(!InstalledPrivilegedHelperInspector.isSafeRemovableLabel("com.apple.helper") && !InstalledPrivilegedHelperInspector.isSafeRemovableLabel("com.bad;rm -rf /"), "Helper allowlist must block Apple and shell-injection labels")
+    print("PASS [v3-13] On-demand privileged helper discovery & label allowlist guards verified")
 }
 
 private func checkUnwrap<T>(_ value: T?, _ message: String) throws -> T {

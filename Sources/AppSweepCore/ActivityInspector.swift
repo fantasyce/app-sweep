@@ -113,23 +113,44 @@ public enum ActivityInspector {
         #if os(macOS)
         let services = try BoundedProcess.run("/bin/launchctl", arguments: ["print", "gui/" + String(userID ?? getuid())], timeout: 3)
         guard !services.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw SweepError.incomplete("后台服务列表为空，运行状态未确认") }
-        var unresolved=services
+        var unresolved = stripDisabledOverrideBlock(services)
         if let applicationPath,(userID ?? getuid()) == getuid(),
            userHome != nil || NativeAcceptance.rules(for:PlatformStamp.current).contains(ApplicationAgentRule.name),
-           identifiers.contains(where:{services.contains($0)}) || services.contains(applicationPath) {
+           identifiers.contains(where:{unresolved.contains($0)}) || unresolved.contains(applicationPath) {
             let app=try AppInspector.inspect(applicationPath),home=try userHome ?? SystemIdentity.home()
             // Only exact verified dormant rows may be removed from this check.
             // Process checks above remain unconditional, and an unknown job
             // containing the same vendor/identifier still blocks execution.
             let declarations=try ApplicationAgentRule.dormantDeclarations(home:home,application:applicationPath,identifier:app.bundleIdentifier)
             let labels=Set(declarations.map(\.label))
-            unresolved=services.split(separator:"\n",omittingEmptySubsequences:false).filter{line in
+            unresolved=unresolved.split(separator:"\n",omittingEmptySubsequences:false).filter{line in
                 let fields=line.split(whereSeparator:{$0 == " " || $0 == "\t"})
                 return !(fields.count == 3 && fields[0] == "0" && (fields[1] == "-" || Int(fields[1]) != nil) && labels.contains(String(fields[2])))
             }.joined(separator:"\n")
         }
         if identifiers.contains(where: { unresolved.contains($0) }) || (applicationPath != nil && unresolved.contains(applicationPath!)) { throw SweepError.denied("关联后台服务仍已注册，运行状态未确认") }
         #endif
+    }
+
+    /// Removes the historical `disabled services = { "label" => enabled|disabled }` override table
+    /// from `launchctl print gui/<uid>` output so stale enable/disable records of already-unloaded
+    /// services do not falsely block uninstalling an idle application.
+    static func stripDisabledOverrideBlock(_ output: String) -> String {
+        var result: [Substring] = []
+        var inDisabledBlock = false
+        for line in output.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !inDisabledBlock && trimmed == "disabled services = {" {
+                inDisabledBlock = true
+                continue
+            }
+            if inDisabledBlock {
+                if trimmed == "}" { inDisabledBlock = false }
+                continue
+            }
+            result.append(line)
+        }
+        return result.joined(separator: "\n")
     }
 
     /// Inspects currently running processes belonging to the specified third-party application

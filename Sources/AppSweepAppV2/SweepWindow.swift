@@ -66,7 +66,7 @@ struct SweepWindow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         Text("App Sweep").font(SketchFont.body(15.5, weight: .semibold)).foregroundColor(palette.ink)
-                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.3"))
+                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.0"))
                             .font(SketchFont.mono(10))
                             .foregroundColor(palette.secondary)
                     }
@@ -196,16 +196,20 @@ struct SweepWindow: View {
         } message: {
             Text("将清理该应用的缓存、偏好设置和本地支持文件，保留 .app 本体不变，应用将恢复为首次安装状态。")
         }
-        .alert("确认关停应用进程并重新扫描？", isPresented: $showStopProcessesConfirm) {
+        .alert("确认解除占用并解锁卸载？", isPresented: $showStopProcessesConfirm) {
             Button("取消", role: .cancel) { }
-            Button("立即关停并重新扫描", role: .destructive) { store.stopSelectedAppProcessesAndRescan() }
+            Button(store.installedSystemHelpersForSelectedApp.isEmpty ? "立即关停并解锁" : "授权移除并解锁", role: .destructive) {
+                store.prepareSelectedAppForUninstall()
+            }
         } message: {
             let appName = store.selectedApp.map { path in
                 store.apps.first(where: { $0.path == path })?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             } ?? "该应用"
-            let procList = store.runningProcessesForSelectedApp.prefix(4).map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
-            let suffix = store.runningProcessesForSelectedApp.count > 4 ? " 等 \(store.runningProcessesForSelectedApp.count) 个进程" : ""
-            Text("将立即关闭「\(appName)」及其后台进程（\(procList)\(suffix)），并移除关联的用户会话后台重启项。未保存的工作可能会丢失。关停后将自动重新扫描卸载清单。")
+            let procs = store.runningProcessesForSelectedApp
+            let helpers = store.installedSystemHelpersForSelectedApp
+            let procLine = procs.isEmpty ? "" : "将关闭「\(appName)」及其运行中进程（\(procs.prefix(3).map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、"))\(procs.count > 3 ? " 等 \(procs.count) 个" : "")），未保存的工作可能会丢失。"
+            let helperLine = helpers.isEmpty ? "" : "将通过 macOS 原生管理员授权弹窗（Touch ID / 密码）停用并移除系统辅助组件：\(helpers.map(\.label).joined(separator: "、"))。"
+            Text([procLine, helperLine, "完成后将自动重新扫描并选中可卸载项。"].filter { !$0.isEmpty }.joined(separator: "\n"))
         }
         .overlay(alignment: .topTrailing) {
             if let notice = store.completionNotice {
@@ -602,7 +606,7 @@ struct SweepWindow: View {
             VStack(alignment: .leading, spacing: 10) {
                 applicationContext(path)
                 if let report = store.report, report.applicationPath == path {
-                    if !store.runningProcessesForSelectedApp.isEmpty {
+                    if !store.runningProcessesForSelectedApp.isEmpty || !store.installedSystemHelpersForSelectedApp.isEmpty {
                         runningProcessBanner
                     }
                     HStack(spacing: 12) {
@@ -610,7 +614,7 @@ struct SweepWindow: View {
                             .toggleStyle(SketchCheckbox()).font(SketchFont.body(12.5)).disabled(store.busy)
                             .help("仅包含归属已确认且符合规则的资料、设置和容器。钥匙串及共享资源始终保留。")
                         Spacer()
-                        if store.hasSystemUninstallPrerequisites {
+                        if store.hasSystemUninstallPrerequisites && store.installedSystemHelpersForSelectedApp.isEmpty {
                             Button("先核对独占系统组件…") { store.reviewUninstallPrerequisites() }
                                 .buttonStyle(StudioGhostButton()).disabled(store.busy)
                         }
@@ -708,24 +712,44 @@ struct SweepWindow: View {
     }()
     private var runningProcessBanner: some View {
         let procs = store.runningProcessesForSelectedApp
-        let summary = procs.prefix(3).map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
-            + (procs.count > 3 ? " 等 \(procs.count) 个进程" : "")
+        let helpers = store.installedSystemHelpersForSelectedApp
+        let title: String = {
+            if !procs.isEmpty && !helpers.isEmpty {
+                return "检测到 \(procs.count) 个运行中进程和 \(helpers.count) 个系统级后台组件，需先解除后才能卸载"
+            } else if !helpers.isEmpty {
+                return "检测到 \(helpers.count) 个系统级后台组件（需管理员授权移除），移除后即可一键卸载"
+            } else {
+                return "检测到 \(procs.count) 个应用进程正在运行，当前已暂停卸载"
+            }
+        }()
+        let buttonTitle = !helpers.isEmpty ? "授权移除系统组件并解锁…" : "关停进程并解锁卸载…"
         return HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Image(systemName: !helpers.isEmpty ? "lock.shield.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 16))
                 .foregroundColor(palette.warning)
             VStack(alignment: .leading, spacing: 3) {
-                Text("检测到 \(procs.count) 个应用进程正在运行，当前已暂停卸载")
+                Text(title)
                     .font(SketchFont.body(12.5, weight: .semibold))
                     .foregroundColor(palette.ink)
-                Text(summary)
-                    .font(SketchFont.mono(10.5))
-                    .foregroundColor(palette.secondary)
-                    .lineLimit(2)
+                if !procs.isEmpty {
+                    let summary = procs.prefix(3).map { "\($0.name) (PID \($0.pid))" }.joined(separator: "、")
+                        + (procs.count > 3 ? " 等 \(procs.count) 个进程" : "")
+                    Text("运行中进程：\(summary)")
+                        .font(SketchFont.mono(10.5))
+                        .foregroundColor(palette.secondary)
+                        .lineLimit(2)
+                }
+                if !helpers.isEmpty {
+                    let helperSummary = helpers.map(\.label).joined(separator: "、")
+                    Text("系统组件（/Library）：\(helperSummary)")
+                        .font(SketchFont.mono(10.5))
+                        .foregroundColor(palette.secondary)
+                        .lineLimit(2)
+                }
             }
             Spacer(minLength: 8)
-            Button("关停进程并重新扫描…") { showStopProcessesConfirm = true }
-                .buttonStyle(StudioSecondaryButton(compact: true))
+            Button(buttonTitle) { showStopProcessesConfirm = true }
+                .buttonStyle(PaperButton())
                 .disabled(store.busy)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -738,7 +762,7 @@ struct SweepWindow: View {
               store.selectedApp != path else { return }
         // A newly chosen app must never inherit another app's registered plan.
         store.closeUnusedDependencyReview()
-        store.selectedApp = path; store.runningProcessesForSelectedApp = []; store.report = nil; store.plan = nil; store.combinedReview = nil
+        store.selectedApp = path; store.runningProcessesForSelectedApp = []; store.installedSystemHelpersForSelectedApp = []; store.report = nil; store.plan = nil; store.combinedReview = nil
         store.selected.removeAll(); store.includeUserData = false
         store.retainedItems = []; store.retainedIssues = []; store.message = ""; store.error = false; store.completionNotice = nil
         store.scan()

@@ -36,10 +36,10 @@ struct AppSweepCommand {
             print(try NativePreferenceExport.encodedDomain(args[1]))
         #endif
         case "--version", "version":
-            print("App Sweep 3.2.3")
+            print("App Sweep 3.3.0")
         case "help", "--help":
             print("""
-            App Sweep 3.2.3 — 原生 macOS 安全清理、空间分析与维护套件
+            App Sweep 3.3.0 — 原生 macOS 安全清理、空间分析与维护套件
 
             常用快捷命令（默认人类可读输出，追加 --json 可输出 JSON）：
               clean [--dry-run] [--yes] [--trash]        智能扫描并直接释放缓存、日志、通讯/开发与 AI 缓存
@@ -210,6 +210,10 @@ struct AppSweepCommand {
             let total = groups.reduce(Int64(0)) { $0 + $1.totalBytes }
             if dryRun {
                 if jsonMode { try emit(groups); return }
+                if groups.isEmpty {
+                    print("未发现已卸载应用的孤儿残留，无需清理。")
+                    return
+                }
                 print("已卸载应用孤儿残留预览（共 \(groups.count) 组 · \(humanBytes(total))）：\n")
                 for g in groups.prefix(30) {
                     print("  \(humanBytes(g.totalBytes).padding(toLength: 10, withPad: " ", startingAt: 0))  \(g.displayName) (\(g.bundleIdentifier)) · \(g.items.count) 处")
