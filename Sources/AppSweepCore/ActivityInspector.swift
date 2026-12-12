@@ -162,11 +162,12 @@ public enum ActivityInspector {
             return []
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        let parentPID = getppid()
         guard let output = try? BoundedProcess.run("/bin/ps", arguments: ["-ww", "-axo", "pid=,command="], timeout: 3),
               let entries = try? processes(output, ownPID: ownPID) else { return [] }
         let lowerAppPath = applicationPath?.lowercased()
         var matched: [RunningApplicationProcess] = []
-        for entry in entries where entry.pid != ownPID {
+        for entry in entries where entry.pid != ownPID && entry.pid != parentPID {
             var isMatch = false
             var displayName: String?
             #if os(macOS)
@@ -179,8 +180,18 @@ public enum ActivityInspector {
             }
             #endif
             if !isMatch {
-                if entry.command.contains(bundleID) || (lowerAppPath != nil && entry.command.lowercased().contains(lowerAppPath!)) {
-                    isMatch = true
+                // Only match when the executable itself (not an unrelated shell's -c argument string)
+                // lives inside the target `.app` bundle or directly contains the bundle identifier.
+                let lowerCmd = entry.command.lowercased()
+                let isShellWrapper = lowerCmd.hasPrefix("zsh ") || lowerCmd.hasPrefix("/bin/zsh ") ||
+                    lowerCmd.hasPrefix("sh ") || lowerCmd.hasPrefix("/bin/sh ") ||
+                    lowerCmd.hasPrefix("bash ") || lowerCmd.hasPrefix("/bin/bash ")
+                if !isShellWrapper {
+                    if let lowerAppPath, lowerCmd.hasPrefix(lowerAppPath + "/") {
+                        isMatch = true
+                    } else if entry.command.contains(bundleID) {
+                        isMatch = true
+                    }
                 }
             }
             guard isMatch else { continue }

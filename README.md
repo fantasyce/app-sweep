@@ -1,8 +1,14 @@
-# App Sweep 3.3.4
+# App Sweep 3.4.0
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.3.4
+## Highlights in v3.4.0
+
+- **100% Agent-Operable CLI Parity（CLI 与 GUI 功能 100% 对齐，全面支持 `--dry-run` 与 `--json`）**: Every GUI workspace is now scriptable and agent-operable through `/Applications/App Sweep.app/Contents/MacOS/app-sweep`:
+  - `smart-care` (parallel full-system health scan & one-click recommended cleanup)
+  - `apps`, `stop-app`, `uninstall-app` (including `--stop-processes`, `--remove-helpers`, `--include-user-data`, and automatic post-uninstall leftover sweep), `slim` (language/architecture optimization), `leftovers`, `reset`
+  - `duplicates`, `similar-images`, `large-files`, `purge`, `analyze`
+  - `launch-agents` (list / `--enable` / `--disable` / `--remove`), `extensions --remove`, `privacy --yes`, `optimize`, `status`, `recovery`, `restore`, `purge-batch`, `recovery-purge-all`
 
 - **Accurate Extensions Filtering**: Restricts Spotlight, QuickLook, PreferencePanes, and Audio/Internet plugin discovery to genuine bundle extensions (`.mdimporter`, `.qlgenerator`, `.prefPane`, `.component`, `.vst3`, `.plugin`), preventing cache files like `ExtensionsCache` from appearing as removable extensions.
 - **Reliable One-Shot CPU Telemetry**: Adds a normalized `getloadavg` fallback when kernel CPU tick counters have not yet advanced during short CLI `status` intervals, eliminating `0.0%` CPU readings under active load.

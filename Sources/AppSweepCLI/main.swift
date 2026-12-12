@@ -36,35 +36,45 @@ struct AppSweepCommand {
             print(try NativePreferenceExport.encodedDomain(args[1]))
         #endif
         case "--version", "version":
-            print("App Sweep 3.3.4")
-        case "help", "--help":
+            print("App Sweep 3.4.0")
+        case "help", "--help", "-h":
             print("""
-            App Sweep 3.3.4 — 原生 macOS 安全清理、空间分析与维护套件
+            App Sweep 3.4.0 — 原生 macOS 安全清理、空间分析与维护套件（Human GUI + 100% Agent CLI）
 
-            常用快捷命令（默认人类可读输出，追加 --json 可输出 JSON）：
-              clean [--dry-run] [--yes] [--trash]        智能扫描并直接释放缓存、日志、通讯/开发与 AI 缓存
-              purge [--root PATH] [--days 14] [--dry-run] [--yes]
-                                                         扫描并清理项目构建产物（node_modules/target/.build 等）
-              analyze [PATH] [--top 20]                  高速空间透镜分析（默认主目录）
-              optimize [--list | --all | --dns --quicklook --ls --fonts --snapshots]
-                                                         执行 macOS 系统维护任务
-              extensions                                 列出浏览器扩展、QuickLook/Spotlight 与应用扩展
-              status                                     实时系统硬件状态（磁盘/内存/CPU/网络/电池）
-              leftovers [--dry-run] [--yes]              自动扫描已卸载应用的孤儿残留
-              reset --app PATH [--yes]                   重置应用设置与缓存（保留 .app 本体）
-              privacy                                    扫描浏览器隐私数据、Crontab 与持久化启动项签名审计
+            智能体检与垃圾清理（默认 --dry-run 只读预览，支持 --json 结构化输出）：
+              smart-care [--dry-run | --yes] [--trash] [--json]          一键全面体检 / 执行推荐清理与维护
+              clean [--dry-run | --yes] [--trash] [--json]               智能扫描并释放缓存、日志、开发与 AI 缓存
+              purge [--root PATH] [--days 14] [--dry-run | --yes] [--json] 清理闲置项目构建产物
+              duplicates [--root PATH] [--min-mb 1] [--yes] [--json]     查找或清理重复文件（保留首份）
+              similar-images [--root PATH] [--threshold 0.45] [--yes] [--json] 查找或清理相似图片（保留最佳）
+              large-files [--root PATH] [--min-mb 50] [--delete PATH --yes] [--json] 扫描或删除指定大文件
+              analyze [PATH] [--top 20] [--json]                         高速空间透镜分析（默认主目录）
 
-            精细审计与恢复命令（保持完整兼容）：
-              scan --app /Applications/Example.app       只读卸载预览
-              scan-junk                                  只读垃圾扫描（JSON）
-              scan-known --bundle-id org.example.app     孤立残留预览
-              apply --app PATH [--include-user-data]     核对计划后移入恢复区
-              recovery                                   恢复批次列表
-              restore --batch UUID                       撤销已登记批次
-              purge-batch --batch UUID                   单独确认永久清空恢复批次
+            应用管理与完整卸载：
+              apps [--all] [--json]                                      列出已安装应用（含版本、副本、运行与系统组件状态）
+              stop-app --app PATH [--remove-helpers] [--yes] [--json]    检查或关停应用进程及 /Library 系统组件
+              uninstall-app --app PATH [--include-user-data] [--stop-processes] [--remove-helpers] [--yes] [--json]
+                                                                         一键完整卸载并自动清孤儿（移入恢复区可撤销）
+              slim --app PATH [--kind languages|architectures] [--keep zh-Hans,en] [--yes] [--json]
+                                                                         应用多语言/多架构精简瘦身（可撤销）
+              leftovers [--dry-run | --yes] [--trash] [--json]           自动扫描或清理已卸载应用孤儿残留
+              reset --app PATH [--yes] [--trash] [--json]                重置应用设置与缓存（保留 .app 本体）
+
+            性能维护、扩展、隐私与恢复：
+              status [--json]                                            实时硬件状态（磁盘/内存/CPU/高负载进程）
+              optimize [--list | --all | --dns --quicklook --ls --fonts --snapshots] [--json]
+                                                                         执行 macOS 系统维护任务
+              launch-agents [--enable LABEL | --disable LABEL | --remove LABEL --yes] [--json]
+                                                                         检查、启停或移除用户后台启动项
+              extensions [--remove PATH --yes] [--json]                  列出或移除用户级浏览器/系统扩展
+              privacy [--yes] [--browser] [--recent] [--json]            隐私与安全自检 / 清理浏览器与最近记录
+              recovery | restore --batch UUID | purge-batch --batch UUID | recovery-purge-all --yes [--json]
+                                                                         恢复区批次查询、撤销与清空
               ignore-list | ignore-add [--path PATH | --category CATEGORY] | ignore-remove [--path PATH | --category CATEGORY]
-                                                         管理保留列表（支持路径或类别）
-              system-status | system-scan | system-apply 系统服务命令
+                                                                         管理保留列表（支持路径或类别）
+
+            精细审计与兼容命令：
+              scan --app PATH | scan-junk | scan-known --bundle-id ID | apply --app PATH | system-status
             """)
         case let name where name.hasPrefix("system-"):
             try await runSystem(args)
@@ -246,6 +256,32 @@ struct AppSweepCommand {
         case "privacy":
             let privacy = PrivacyAuditEngine()
             let report = await privacy.scanAll()
+            if args.contains("--yes") {
+                let doBrowser = args.contains("--browser") || !args.contains("--recent")
+                let doRecent = args.contains("--recent") || !args.contains("--browser")
+                var removedBrowser = 0
+                var freedBrowser: Int64 = 0
+                var issue: String?
+                if doBrowser {
+                    let safeItems = report.browserItems.filter { !$0.browserIsRunning }
+                    if !safeItems.isEmpty {
+                        let res = try await privacy.cleanBrowserItems(safeItems)
+                        removedBrowser = res.removedItems.count
+                        freedBrowser = res.freedBytes
+                        issue = res.issue
+                    }
+                }
+                let clearedRecent = doRecent ? (try await privacy.clearRecentDocumentLists()) : 0
+                let out = CLIPrivacyCleanResult(
+                    removedBrowserItems: removedBrowser,
+                    freedBrowserBytes: freedBrowser,
+                    clearedRecentLists: clearedRecent,
+                    issue: issue
+                )
+                if jsonMode { try emit(out); return }
+                print("✓ 隐私清理完成：清理浏览器记录 \(removedBrowser) 项（\(humanBytes(freedBrowser))），清除系统最近列表 \(clearedRecent) 项")
+                return
+            }
             if jsonMode { try emit(report); return }
             print("App Sweep 隐私与安全自检")
             print("  浏览器隐私记录：\(report.browserItems.count) 项（\(humanBytes(report.totalBrowserBytes))）")
@@ -254,10 +290,21 @@ struct AppSweepCommand {
             for f in report.securityFindings.prefix(15) {
                 print("    [\(f.severity.rawValue)] \(f.title) — \(f.detail)")
             }
+            if !report.browserItems.isEmpty || !report.recentListPaths.isEmpty {
+                print("\n提示：追加 --yes [--browser] [--recent] 清理未运行浏览器的隐私记录与最近列表。")
+            }
 
         case "extensions":
             let manager = ExtensionsManager()
             let items = await manager.listAll()
+            if let removePath = option("--remove", in: args) {
+                guard args.contains("--yes") else { throw SweepError.invalid("移除扩展必须同时追加 --yes") }
+                guard let target = items.first(where: { $0.path == removePath }) else { throw SweepError.invalid("未找到指定路径的扩展：\(removePath)") }
+                try await manager.removeExtension(target)
+                if jsonMode { try emit(["removed": target.path, "name": target.name]); return }
+                print("✓ 已将用户扩展移至废纸篓：\(target.name) (\(target.path))")
+                return
+            }
             if jsonMode { try emit(items); return }
             print("App Sweep 系统与浏览器扩展清单（共 \(items.count) 项）：\n")
             for ext in items.prefix(50) {
@@ -313,7 +360,9 @@ struct AppSweepCommand {
             let data = try SweepEngine.previewLegacyReport(path)
             FileHandle.standardOutput.write(data); print("\n只读预览：报告中的路径和自由文本不具有执行权限。")
         case "trash-path": throw SweepError.denied("trash-path 已停用，不能直接提交路径删除")
-        default: throw SweepError.invalid("未知命令；使用 --help 查看安全接口")
+        default:
+            if try await runAgentCommand(command, args: args, engine: engine, jsonMode: jsonMode) { return }
+            throw SweepError.invalid("未知命令；使用 --help 查看安全接口")
         }
     }
 }
