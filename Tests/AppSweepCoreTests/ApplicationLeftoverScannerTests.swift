@@ -201,6 +201,11 @@ final class ApplicationLeftoverScannerTests: XCTestCase {
         let stripped = ActivityInspector.stripDisabledOverrideBlock(sampleLaunchctl)
         XCTAssertTrue(stripped.contains("com.example.active"))
         XCTAssertFalse(stripped.contains("com.macpaw.CleanMyMac5"))
+
+        // Verify non-privileged osascript runner executes cleanly without BoundedProcess 30s timeout rejection
+        let (status, text) = try InstalledPrivilegedHelperInspector.runInteractiveOsascript("return \"ok\"")
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(text.trimmingCharacters(in: .whitespacesAndNewlines), "ok")
     }
 }
 #endif

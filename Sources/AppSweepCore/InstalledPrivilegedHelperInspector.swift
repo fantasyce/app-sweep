@@ -98,17 +98,18 @@ public enum InstalledPrivilegedHelperInspector {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let appleScript = "do shell script \"\(escaped)\" with administrator privileges"
-        let output = try BoundedProcess.capture("/usr/bin/osascript", arguments: ["-e", appleScript], timeout: 120, mergeStderr: true)
-        if output.status != 0 {
-            let text = output.text.lowercased()
-            if text.contains("user canceled") || text.contains("-128") {
+        let (status, text) = try runInteractiveOsascript(appleScript)
+        if status != 0 {
+            let lower = text.lowercased()
+            if lower.contains("user canceled") || lower.contains("-128") {
                 return PrivilegedHelperRemovalResult(
                     removedLabels: [],
                     remainingHelpers: installedHelpers(for: applicationPath),
                     cancelledByUser: true
                 )
             }
-            throw SweepError.denied("管理员授权未能完成系统组件移除：" + output.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            let detail = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw SweepError.denied("管理员授权未能完成系统组件移除" + (detail.isEmpty ? "" : "：" + detail))
         }
         let remaining = installedHelpers(for: applicationPath)
         let remainingLabels = Set(remaining.map(\.label))
@@ -122,4 +123,26 @@ public enum InstalledPrivilegedHelperInspector {
         throw SweepError.denied("当前平台不支持管理员授权移除系统组件")
         #endif
     }
+
+    #if os(macOS)
+    /// Executes an interactive AppleScript via `Foundation.Process` so macOS Touch ID / Admin Password
+    /// prompts are not rejected by `BoundedProcess`'s 30-second background-probe timeout cap.
+    static func runInteractiveOsascript(_ script: String) throws -> (status: Int32, text: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+        } catch {
+            throw SweepError.denied("无法启动系统管理员授权界面：" + error.localizedDescription)
+        }
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return (process.terminationStatus, text)
+    }
+    #endif
 }

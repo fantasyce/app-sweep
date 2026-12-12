@@ -1,8 +1,11 @@
-# App Sweep 3.3.0
+# App Sweep 3.3.1
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
 
-## Highlights in v3.3.0
+## Highlights in v3.3.1
+
+- **Interactive Admin Prompt Reliability**: Fixed `"子进程参数无效"` when invoking macOS native Touch ID / Admin Password authorization for `/Library` helper removal by running interactive `osascript` via `Foundation.Process` outside `BoundedProcess`'s 30s background-probe timeout cap.
+- **Cleaner Status Banner & Details Popover**: Only shows `"查看说明"` when there are retained items/issues or long messages, sizes the popover dynamically instead of leaving empty vertical space, and adds a quick dismiss button.
 
 - **One-Click Unlock & On-Demand Admin Helper Removal（按需管理员授权移除系统辅助组件，无需安装后台服务）**: Apps with `/Library/PrivilegedHelperTools` or `/Library/LaunchDaemons` (such as CleanMyMac, Docker, etc.) no longer hit a dead-end requiring a separate `.pkg` root daemon. App Sweep now surfaces a unified readiness banner listing both running processes and `/Library` helpers, and lets you stop processes + remove exclusive helpers via a single native macOS Touch ID / Admin Password prompt, then immediately unlocks and pre-selects the app for uninstall.
 - **Instant Uninstall Pre-Selection（卸载自动预选）**: Ready-to-uninstall applications automatically pre-select the app bundle and safe caches on scan (and checking "同时清理用户数据" immediately selects verified user data), eliminating tedious manual checkbox hunting.

@@ -66,7 +66,7 @@ struct SweepWindow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         Text("App Sweep").font(SketchFont.body(15.5, weight: .semibold)).foregroundColor(palette.ink)
-                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.0"))
+                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.1"))
                             .font(SketchFont.mono(10))
                             .foregroundColor(palette.secondary)
                     }
@@ -309,11 +309,18 @@ struct SweepWindow: View {
                 Text(store.message.isEmpty ? "本次有保留或未处理的项目。" : store.message)
                     .font(SketchFont.body(12.5)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel((store.error ? "未完成。" : "状态。") + store.message)
-                Button("查看说明") { showStatusDetails = true }.buttonStyle(StudioGhostButton()).fixedSize()
-                    .popover(isPresented: $showStatusDetails) { statusDetails }
+                if !store.retainedItems.isEmpty || !store.retainedIssues.isEmpty || store.message.count > 48 {
+                    Button("查看说明") { showStatusDetails = true }.buttonStyle(StudioGhostButton()).fixedSize()
+                        .popover(isPresented: $showStatusDetails) { statusDetails }
+                }
                 if store.workspace != .recovery && !store.recentRecovery.isEmpty {
                     Button("恢复记录") { store.switchWorkspace(.recovery) }.buttonStyle(StudioGhostButton()).fixedSize()
                 }
+                Button {
+                    store.message = ""; store.error = false; store.retainedItems = []; store.retainedIssues = []
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold)).foregroundColor(palette.secondary)
+                }.buttonStyle(.plain).help("关闭提示")
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(store.error ? palette.coral : palette.sage)
@@ -322,28 +329,38 @@ struct SweepWindow: View {
         }
     }
     private var statusDetails: some View {
-        ScrollView {
+        let hasLists = !store.retainedItems.isEmpty || !store.retainedIssues.isEmpty
+        return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if !store.message.isEmpty { Text(store.message).font(SketchFont.body(14)).textSelection(.enabled) }
+                if !store.message.isEmpty {
+                    Text(store.message)
+                        .font(SketchFont.body(13.5))
+                        .foregroundColor(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
                 if !store.retainedItems.isEmpty {
-                    Text("保留的 \(store.retainedItems.count) 项").font(SketchFont.body(17))
+                    Text("保留的 \(store.retainedItems.count) 项").font(SketchFont.body(15, weight: .semibold))
                     ForEach(store.retainedItems) { item in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(URL(fileURLWithPath: item.path).lastPathComponent).font(SketchFont.body(14))
+                            Text(URL(fileURLWithPath: item.path).lastPathComponent).font(SketchFont.body(13.5, weight: .medium))
                             Text(item.ignoredReason ?? item.retentionReason ?? (item.userData ? "按选择保留用户数据" : "本次未选择"))
-                                .font(SketchFont.body(13)).foregroundColor(palette.secondary)
-                            Text(item.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                                .font(SketchFont.body(12.5)).foregroundColor(palette.secondary)
+                            Text(item.path).font(.system(size: 11, design: .monospaced)).foregroundColor(palette.secondary).textSelection(.enabled)
                         }
                     }
                 }
                 if !store.retainedIssues.isEmpty {
-                    Text("未处理范围").font(SketchFont.body(17))
+                    Text("未处理范围").font(SketchFont.body(15, weight: .semibold))
                     ForEach(Array(store.retainedIssues.enumerated()), id: \.offset) { _, issue in
-                        Text(issue).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                        Text(issue).font(.system(size: 11, design: .monospaced)).foregroundColor(palette.secondary).textSelection(.enabled)
                     }
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
-        }.frame(width: 430, height: 300).background(PaperBackground())
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+        }
+        .frame(width: 420)
+        .frame(minHeight: hasLists ? 200 : 72, maxHeight: hasLists ? 340 : 180)
+        .background(PaperBackground())
     }
     private var scanWorkspace: some View {
         VStack(alignment: .leading, spacing: 10) {

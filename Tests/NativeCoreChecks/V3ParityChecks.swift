@@ -335,7 +335,9 @@ import Darwin
     let detectedHelpers = InstalledPrivilegedHelperInspector.installedHelpers(for: helperApp, libraryRoot: fakeLib)
     try check(detectedHelpers.count == 1 && detectedHelpers[0].existingPaths.count == 2, "Must detect both PrivilegedHelperTools binary and LaunchDaemons plist")
     try check(!InstalledPrivilegedHelperInspector.isSafeRemovableLabel("com.apple.helper") && !InstalledPrivilegedHelperInspector.isSafeRemovableLabel("com.bad;rm -rf /"), "Helper allowlist must block Apple and shell-injection labels")
-    print("PASS [v3-13] On-demand privileged helper discovery & label allowlist guards verified")
+    let (osaStatus, osaOut) = try InstalledPrivilegedHelperInspector.runInteractiveOsascript("return \"ok\"")
+    try check(osaStatus == 0 && osaOut.trimmingCharacters(in: .whitespacesAndNewlines) == "ok", "Interactive osascript runner failed")
+    print("PASS [v3-13] On-demand privileged helper discovery, label allowlist & interactive osascript runner verified")
 }
 
 private func checkUnwrap<T>(_ value: T?, _ message: String) throws -> T {
