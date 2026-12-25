@@ -256,9 +256,10 @@ extension AppSweepCommand {
 
         case "uninstall-app":
             guard let path = option("--app", in: args) else { throw SweepError.invalid("缺少 --app PATH") }
-            let includeData = args.contains("--include-user-data")
+            let includeData = !args.contains("--keep-user-data")
             let dryRun = args.contains("--dry-run") || !args.contains("--yes")
             let appID = (NSDictionary(contentsOfFile: path + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String) ?? ""
+            let crashPaths = ApplicationManagementService.crashReporterPlistPaths(forApplicationAt: path, home: FileManager.default.homeDirectoryForCurrentUser.path)
             if !dryRun {
                 if args.contains("--stop-processes"), !appID.isEmpty {
                     _ = try await ActivityInspector.terminateProcesses(for: appID, applicationPath: path, force: true)
@@ -280,27 +281,54 @@ extension AppSweepCommand {
                 let helpers = InstalledPrivilegedHelperInspector.installedHelpers(for: path)
                 print("应用卸载预览（--dry-run）：\(path)")
                 print("  可卸载项：\(selectable.count) 项（\(humanBytes(total))），保留项：\(report.candidates.count - selectable.count) 项")
+                if !appID.isEmpty {
+                    let mgmt = ApplicationManagementService()
+                    let previewExtras = (try? await mgmt.previewLeftoversAfterUninstall(
+                        bundleIdentifier: appID,
+                        applicationPath: path,
+                        includeUserData: includeData,
+                        excludingPaths: Set(selectable.map(\.path))
+                    )) ?? []
+                    if !previewExtras.isEmpty {
+                        let extraBytes = previewExtras.reduce(Int64(0)) { $0 + $1.bytes }
+                        print("  卸载后同步清理独占残留：\(previewExtras.count) 项（\(humanBytes(extraBytes))）")
+                    }
+                }
                 if !procs.isEmpty { print("  ⚠ 运行中进程：\(procs.count) 个（执行时可追加 --stop-processes）") }
                 if !helpers.isEmpty { print("  ⚠ 系统组件：\(helpers.map(\.label).joined(separator: "、"))（执行时可追加 --remove-helpers）") }
-                print("\n提示：追加 --yes [--include-user-data] [--stop-processes] [--remove-helpers] 执行卸载。")
+                print("\n提示：默认彻底卸载（含用户数据与独占残留）；追加 --yes [--keep-user-data] [--stop-processes] [--remove-helpers] 执行卸载。")
                 return true
             }
             guard !selectable.isEmpty else {
                 let firstReason = report.candidates.first(where: { $0.category == .application })?.retentionReason ?? "没有可卸载项"
-                throw SweepError.denied("当前无法卸载：\(firstReason)")
+                let procHint = (!appID.isEmpty && !ActivityInspector.runningProcesses(bundleID: appID, applicationPath: path).isEmpty)
+                    ? "（可追加 --stop-processes 自动关停后卸载）"
+                    : ""
+                throw SweepError.denied("当前无法卸载：\(firstReason)\(procHint)")
             }
             let plan = try await engine.makePlan(reportID: report.id, selected: Set(selectable.map(\.id)), includeUserData: includeData)
             let exec = try await engine.execute(planID: plan.id)
             var sweptCount = 0
             var sweptBytes: Int64 = 0
-            if exec.status == .isolated, includeData, !appID.isEmpty {
+            var leftoverIssue: String?
+            if exec.status == .isolated, !appID.isEmpty {
                 let mgmt = ApplicationManagementService()
                 let disp: CleanupDisposition = args.contains("--direct") ? .directDelete : .moveToTrash
-                if let extra = try? await mgmt.removeLeftoversForUninstalledApp(bundleIdentifier: appID, disposition: disp) {
+                do {
+                    let extra = try await mgmt.removeLeftoversForUninstalledApp(
+                        bundleIdentifier: appID,
+                        includeUserData: includeData,
+                        crashReporterPaths: crashPaths,
+                        disposition: disp
+                    )
                     sweptCount = extra.removedItems.count
                     sweptBytes = extra.freedBytes
+                    leftoverIssue = extra.issue
+                } catch {
+                    leftoverIssue = "部分独占残留未能同步清理：" + error.localizedDescription
                 }
             }
+            let finalIssue = [exec.issue, leftoverIssue].compactMap { $0 }.joined(separator: "；")
             let out = CLIUninstallResult(
                 applicationPath: path,
                 bundleIdentifier: appID,
@@ -310,10 +338,11 @@ extension AppSweepCommand {
                 isolatedItemCount: plan.items.count,
                 sweptLeftoverCount: sweptCount,
                 sweptLeftoverBytes: sweptBytes,
-                issue: exec.issue
+                issue: finalIssue.isEmpty ? nil : finalIssue
             )
             if jsonMode { try emit(out); return true }
-            print("✓ 卸载完成（\(out.status)）：已移入恢复区 \(out.isolatedItemCount) 项（\(humanBytes(out.isolatedBytes))），同步清理子组件/容器残留 \(out.sweptLeftoverCount) 项（\(humanBytes(out.sweptLeftoverBytes))）")
+            print("✓ 卸载完成（\(out.status)）：已移入恢复区 \(out.isolatedItemCount) 项（\(humanBytes(out.isolatedBytes))），同步清理子组件/独占残留 \(out.sweptLeftoverCount) 项（\(humanBytes(out.sweptLeftoverBytes))）")
+            if let issue = out.issue { print("  ⚠ \(issue)") }
             if let bid = out.recoveryBatchID { print("  恢复批次 ID：\(bid.uuidString)") }
             return true
 

@@ -62,7 +62,7 @@ struct AccessOnboardingView: View {
 
                     SketchDisclosure("安装或修复可选系统清理服务") {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("如需覆盖 /Library/Caches 等系统目录，可打开同批次构建的 App-Sweep-System-Service-3.4.0.pkg 完成安装认证，然后返回核对。")
+                            Text("如需覆盖 /Library/Caches 等系统目录，可打开同批次构建的 App-Sweep-System-Service-3.5.0.pkg 完成安装认证，然后返回核对。")
                                 .fixedSize(horizontal: false, vertical: true)
                             Button("选择配套服务安装包…") { store.chooseServiceInstaller() }
                                 .buttonStyle(StudioSecondaryButton(compact: true)).disabled(store.checkingAccess)

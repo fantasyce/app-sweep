@@ -66,7 +66,7 @@ struct SweepWindow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         Text("App Sweep").font(SketchFont.body(15.5, weight: .semibold)).foregroundColor(palette.ink)
-                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.4.0"))
+                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.5.0"))
                             .font(SketchFont.mono(10))
                             .foregroundColor(palette.secondary)
                     }
@@ -627,14 +627,41 @@ struct SweepWindow: View {
                         runningProcessBanner
                     }
                     HStack(spacing: 12) {
-                        Toggle("同时清理用户数据", isOn: Binding(get: { store.includeUserData }, set: { store.toggleData($0) }))
+                        Toggle("彻底卸载（同时清理偏好、支持目录与容器数据）", isOn: Binding(get: { store.includeUserData }, set: { store.toggleData($0) }))
                             .toggleStyle(SketchCheckbox()).font(SketchFont.body(12.5)).disabled(store.busy)
-                            .help("仅包含归属已确认且符合规则的资料、设置和容器。钥匙串及共享资源始终保留。")
+                            .help("默认一并清理该应用独占的偏好设置、支持目录、容器与子组件残留；取消勾选可仅卸载应用与非数据残留。钥匙串及共享资源始终保留。")
                         Spacer()
                         if store.hasSystemUninstallPrerequisites && store.installedSystemHelpersForSelectedApp.isEmpty {
                             Button("先核对独占系统组件…") { store.reviewUninstallPrerequisites() }
                                 .buttonStyle(StudioGhostButton()).disabled(store.busy)
                         }
+                    }
+                    let extraLeftovers = store.activeUninstallLeftovers
+                    if !extraLeftovers.isEmpty {
+                        let extraBytes = extraLeftovers.reduce(Int64(0)) { $0 + $1.bytes }
+                        SketchDisclosure("卸载后将同步清理的独占残留 · \(extraLeftovers.count) 项（\(byteText(extraBytes))，移至废纸篓）") {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(extraLeftovers) { item in
+                                        HStack(spacing: 8) {
+                                            StudioBadge(text: item.locationTitle, tone: .accent)
+                                            Text(item.path)
+                                                .font(SketchFont.mono(10.5))
+                                                .foregroundColor(palette.ink)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                            Text(byteText(item.bytes))
+                                                .font(SketchFont.mono(10.5))
+                                                .foregroundColor(palette.secondary)
+                                        }
+                                    }
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }.frame(maxHeight: 140)
+                        }
+                        .font(SketchFont.body(12.5))
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .studioCard(cornerRadius: 11)
                     }
                     CandidateList(report: report, showsCategorySidebar: false).environmentObject(store)
                 } else {
@@ -779,8 +806,8 @@ struct SweepWindow: View {
               store.selectedApp != path else { return }
         // A newly chosen app must never inherit another app's registered plan.
         store.closeUnusedDependencyReview()
-        store.selectedApp = path; store.runningProcessesForSelectedApp = []; store.installedSystemHelpersForSelectedApp = []; store.report = nil; store.plan = nil; store.combinedReview = nil
-        store.selected.removeAll(); store.includeUserData = false
+        store.selectedApp = path; store.runningProcessesForSelectedApp = []; store.installedSystemHelpersForSelectedApp = []; store.pendingUninstallLeftovers = []; store.report = nil; store.plan = nil; store.combinedReview = nil
+        store.selected.removeAll(); store.includeUserData = SweepStore.defaultIncludeUserData(for: store.workspace)
         store.retainedItems = []; store.retainedIssues = []; store.message = ""; store.error = false; store.completionNotice = nil
         store.scan()
     }
@@ -794,10 +821,16 @@ struct SweepWindow: View {
             if hasScan {
                 Button("重新扫描") { store.scan() }.buttonStyle(StudioSecondaryButton(compact: true)).disabled(store.busy)
                 Spacer(minLength: 4)
+                let extraLeftovers = workspace == .uninstall ? store.activeUninstallLeftovers : []
+                let extraBytes = extraLeftovers.reduce(Int64(0)) { $0 + $1.bytes }
+                let mainSizeText = unknown == selected.count && unknown > 0 ? "体积未确认" : byteText(bytes) + (unknown > 0 ? " + 未确认" : "")
+                let summaryText = extraLeftovers.isEmpty
+                    ? "已选 \(selected.count) 项 · \(mainSizeText)"
+                    : "已选 \(selected.count) 项（\(mainSizeText)）+ \(extraLeftovers.count) 项独占残留（\(byteText(extraBytes))）"
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("已选 \(selected.count) 项 · " + (unknown == selected.count && unknown > 0 ? "体积未确认" : byteText(bytes) + (unknown > 0 ? " + 未确认" : "")))
+                    Text(summaryText)
                         .font(SketchFont.body(13.5, weight: .semibold)).foregroundColor(palette.ink).monospacedDigit()
-                    Text(workspace == .uninstall ? "应用卸载将先移入恢复区，支持随时撤销" : store.tierADisposition.title)
+                    Text(workspace == .uninstall ? "应用主体移入恢复区，独占残留移至废纸篓，均支持撤销" : store.tierADisposition.title)
                         .font(SketchFont.body(11)).foregroundColor(palette.secondary)
                 }
                 if workspace == .junk && store.tierADisposition != .isolatedRecovery {

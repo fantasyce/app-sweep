@@ -105,6 +105,14 @@ final class SweepStore: ObservableObject {
     @Published var retainedIssues: [String] = []
     @Published var selected = Set<UUID>()
     @Published var includeUserData = false
+    @Published var pendingUninstallLeftovers: [OrphanLeftoverItem] = []
+    private var pendingCrashReporterPaths: [String] = []
+    var activeUninstallLeftovers: [OrphanLeftoverItem] {
+        pendingUninstallLeftovers.filter { includeUserData || !$0.isUserDataLocation }
+    }
+    static func defaultIncludeUserData(for workspace: Workspace) -> Bool {
+        workspace == .uninstall
+    }
     @Published var plan: CleanupPlan?
     @Published var recoveryRows: [CleanupRecoveryRow] = []
     @Published private(set) var recentRecovery: [RecentRecovery] = []
@@ -174,7 +182,8 @@ final class SweepStore: ObservableObject {
                 guard let self, !self.busy else { return }
                 if !self.folderAccess.contains(url), url.startAccessingSecurityScopedResource() { self.folderAccess.append(url) }
                 self.selectedApp = url.path; self.report = nil; self.plan = nil
-                self.selected.removeAll(); self.includeUserData = false
+                self.selected.removeAll(); self.includeUserData = Self.defaultIncludeUserData(for: self.workspace)
+                self.pendingUninstallLeftovers = []; self.pendingCrashReporterPaths = []
                 self.retainedItems = []; self.retainedIssues = []
                 self.message = "已选择 \(url.deletingPathExtension().lastPathComponent)。查看卸载明细后再核对本次计划。"
                 self.error = false
@@ -279,7 +288,8 @@ final class SweepStore: ObservableObject {
         self.selectedApp = nil
         self.runningProcessesForSelectedApp = []
         self.installedSystemHelpersForSelectedApp = []
-        report = nil; plan = nil; selected.removeAll(); includeUserData = false
+        pendingUninstallLeftovers = []; pendingCrashReporterPaths = []
+        report = nil; plan = nil; selected.removeAll(); includeUserData = Self.defaultIncludeUserData(for: workspace)
     }
     var canReview: Bool {
         guard !busy, !selected.isEmpty else { return false }
@@ -301,7 +311,8 @@ final class SweepStore: ObservableObject {
         closeUnusedDependencyReview()
         NSApp?.keyWindow?.makeFirstResponder(nil)
         workspace = next; combinedReview = nil; retainedItems = []; retainedIssues = []
-        selected.removeAll(); plan = nil; includeUserData = false; message = ""; completionNotice = nil
+        pendingUninstallLeftovers = []; pendingCrashReporterPaths = []
+        selected.removeAll(); plan = nil; includeUserData = Self.defaultIncludeUserData(for: next); message = ""; completionNotice = nil
         optimizationSelection = nil; optimizationInteractionID = nil
         if next == .recovery { loadRecovery() }
         if next == .preferences { checkPreparation(); loadIgnores() }
@@ -377,14 +388,16 @@ final class SweepStore: ObservableObject {
     private func ignoreSettingsChanged() async {
         await coordinator.close()
         report = nil; overview = nil; plan = nil; combinedReview = nil
-        selected.removeAll(); retainedItems = []; retainedIssues = []; includeUserData = false
+        pendingUninstallLeftovers = []; pendingCrashReporterPaths = []
+        selected.removeAll(); retainedItems = []; retainedIssues = []; includeUserData = Self.defaultIncludeUserData(for: workspace)
         message = "保留列表已更新。请重新扫描后核对新的计划；已有恢复记录仍可使用。"
     }
     func scan() {
         guard !busy, !preparationRequired else { return }
         if workspace == .junk { overview = nil; scanPreview = nil } else { report = nil }
         plan = nil; combinedReview = nil
-        retainedItems = []; retainedIssues = []; selected.removeAll(); includeUserData = false
+        pendingUninstallLeftovers = []; pendingCrashReporterPaths = []
+        retainedItems = []; retainedIssues = []; selected.removeAll(); includeUserData = Self.defaultIncludeUserData(for: workspace)
         let space = workspace, path = selectedApp
         if space == .junk {
             scanStartedAt = Date(); scanProgress = .init(stage:"准备扫描",discoveredCount:0)
@@ -402,10 +415,24 @@ final class SweepStore: ObservableObject {
                         InstalledPrivilegedHelperInspector.installedHelpers(for: path)
                     )
                 }.value
+                let crashPaths = ApplicationManagementService.crashReporterPlistPaths(forApplicationAt: path, home: FileManager.default.homeDirectoryForCurrentUser.path)
+                var predictedExtras: [OrphanLeftoverItem] = []
+                if let appID, !appID.isEmpty {
+                    let executablePaths = Set(output.selectableCandidates(includeUserData: true).filter(\.executionAllowed).map(\.path))
+                    predictedExtras = (try? await self.appManager.previewLeftoversAfterUninstall(
+                        bundleIdentifier: appID,
+                        applicationPath: path,
+                        installedApps: self.apps.isEmpty ? nil : self.apps,
+                        includeUserData: true,
+                        excludingPaths: executablePaths
+                    )) ?? []
+                }
                 try Task.checkCancellation()
                 self.report = output
                 self.runningProcessesForSelectedApp = running
                 self.installedSystemHelpersForSelectedApp = helpers
+                self.pendingUninstallLeftovers = predictedExtras
+                self.pendingCrashReporterPaths = crashPaths
                 self.selected = Self.defaultUninstallSelection(for: output, includeUserData: self.includeUserData)
                 self.error = !output.complete
                 // CandidateList presents incomplete discovery once, beside its results.
@@ -537,7 +564,21 @@ final class SweepStore: ObservableObject {
             self.runningProcessesForSelectedApp = freshRunning
             self.installedSystemHelpersForSelectedApp = freshHelpers
             let output = try await self.engine.scanApplication(path)
+            let crashPaths = ApplicationManagementService.crashReporterPlistPaths(forApplicationAt: path, home: FileManager.default.homeDirectoryForCurrentUser.path)
+            var predictedExtras: [OrphanLeftoverItem] = []
+            if !appID.isEmpty {
+                let executablePaths = Set(output.selectableCandidates(includeUserData: true).filter(\.executionAllowed).map(\.path))
+                predictedExtras = (try? await self.appManager.previewLeftoversAfterUninstall(
+                    bundleIdentifier: appID,
+                    applicationPath: path,
+                    installedApps: self.apps.isEmpty ? nil : self.apps,
+                    includeUserData: true,
+                    excludingPaths: executablePaths
+                )) ?? []
+            }
             self.report = output
+            self.pendingUninstallLeftovers = predictedExtras
+            self.pendingCrashReporterPaths = crashPaths
             self.selected = Self.defaultUninstallSelection(for: output, includeUserData: self.includeUserData)
             self.error = !output.complete
 
@@ -627,6 +668,7 @@ final class SweepStore: ObservableObject {
         }
         guard let plan else { return }; self.plan = nil
         let uninstallApp = plan.items.first(where: { $0.category == .application })
+        let capturedCrashPaths = self.pendingCrashReporterPaths
         self.scanStartedAt = Date()
         self.scanProgress = ScanProgress(
             stage: uninstallApp != nil
@@ -641,21 +683,37 @@ final class SweepStore: ObservableObject {
             self.retainedIssues = result.retainedIssues ?? []
             var extraLeftoverCount = 0
             var extraLeftoverBytes: Int64 = 0
+            var extraLeftoverIssue: String?
             if result.status == .isolated {
                 let moved = Set(plan.items.map(\.id))
                 self.retainedItems = self.report?.candidates.filter { !moved.contains($0.id) } ?? []
                 if let app = uninstallApp {
                     self.apps.removeAll { $0.path == app.path || $0.path.hasPrefix(app.path + "/") }; self.selectedApp = nil
-                    if plan.includeUserData, let bid = app.bundleIdentifier, !bid.isEmpty {
-                        self.scanProgress = ScanProgress(stage: "正在同步清理该应用的子组件与容器残留…", discoveredCount: plan.items.count)
+                    self.pendingUninstallLeftovers = []; self.pendingCrashReporterPaths = []
+                    if let bid = app.bundleIdentifier, !bid.isEmpty {
+                        self.scanProgress = ScanProgress(stage: "正在同步清理该应用的子组件与独占残留…", discoveredCount: plan.items.count)
                         let mgmt = ApplicationManagementService()
-                        if let extra = try? await mgmt.removeLeftoversForUninstalledApp(
-                            bundleIdentifier: bid,
-                            installedApps: self.apps,
-                            disposition: .moveToTrash
-                        ) {
+                        do {
+                            let extra = try await mgmt.removeLeftoversForUninstalledApp(
+                                bundleIdentifier: bid,
+                                installedApps: self.apps,
+                                includeUserData: plan.includeUserData,
+                                crashReporterPaths: capturedCrashPaths,
+                                disposition: .moveToTrash
+                            )
                             extraLeftoverCount = extra.removedItems.count
                             extraLeftoverBytes = extra.freedBytes
+                            extraLeftoverIssue = extra.issue
+                            let removedPaths = Set(extra.removedItems.map(\.path))
+                            if !removedPaths.isEmpty {
+                                self.orphanLeftovers = self.orphanLeftovers.compactMap { group -> OrphanLeftoverGroup? in
+                                    let kept = group.items.filter { !removedPaths.contains($0.path) }
+                                    guard !kept.isEmpty else { return nil }
+                                    return OrphanLeftoverGroup(bundleIdentifier: group.bundleIdentifier, displayName: group.displayName, items: kept)
+                                }
+                            }
+                        } catch {
+                            extraLeftoverIssue = "部分独占残留未能同步清理：" + error.localizedDescription
                         }
                     }
                 }
@@ -666,11 +724,18 @@ final class SweepStore: ObservableObject {
                 self.report = self.report?.excluding(Set(plan.items.map(\.id)))
                 self.retainedItems = []; self.retainedIssues = []
                 if extraLeftoverCount > 0 {
-                    self.completionNotice = "已卸载并移入恢复区，同步清理 \(extraLeftoverCount) 项子组件与容器残留（\(byteText(extraLeftoverBytes))，已移至废纸篓）"
+                    let suffix = extraLeftoverIssue.map { "（\($0)）" } ?? ""
+                    self.completionNotice = "已卸载并移入恢复区，同步清理 \(extraLeftoverCount) 项独占残留（\(byteText(extraLeftoverBytes))，已移至废纸篓）\(suffix)"
+                } else if let extraLeftoverIssue {
+                    self.completionNotice = "已将 \(plan.items.count) 项移入恢复区，可撤销（\(extraLeftoverIssue)）"
                 } else {
                     self.completionNotice = "已将 \(plan.items.count) 项移入恢复区，可撤销"
                 }
-                self.message = ""; self.error = false
+                if let extraLeftoverIssue {
+                    self.message = extraLeftoverIssue; self.error = false
+                } else {
+                    self.message = ""; self.error = false
+                }
             } else { self.report = nil }
             self.selected.removeAll()
         }

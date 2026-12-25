@@ -1,6 +1,12 @@
-# App Sweep 3.4.0
+# App Sweep 3.5.0
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
+
+## Highlights in v3.5.0
+
+- **One-Shot Thorough Uninstall by Default (GUI & CLI)**: Uninstalling an app now defaults to thorough cleanup (including preferences, support directories, containers, dynamic sub-domain plists, `Saved Application State`, and exact `<Executable>_<UUID>.plist` CrashReporter entries for the uninstalled bundle), with an explicit opt-out toggle in the GUI and `--keep-user-data` in the CLI. The uninstall view, footer, `PlanSheet`, and `uninstall-app --dry-run` transparently preview all exclusive remnants that will be swept to Trash right after the `.app` is isolated, and surface any partial cleanup issues instead of silently swallowing them.
+- **Ancestor-Safe CLI Process Checks**: `ActivityInspector.ensureStopped` and `runningProcesses` now walk `ppid` ancestors so shell wrappers like `zsh -c` / `sh -c` invoking `app-sweep` never self-block on their own command arguments, while keeping `NSRunningApplication` identity checks unconditional, preserving non-ancestor external process blocking, and reporting exact process name & PID in refusal messages (with a `--stop-processes` CLI hint).
+- **Family-Grouped Orphan Leftovers & `Saved Application State` Coverage**: `scanOrphanLeftovers` collapses child/sub-domain remnants under their main bundle ID family (with safe fallback folding when the root plist is absent, while keeping distinct 4-segment apps separate), picks readable product names for `displayName` instead of trailing timestamps/hashes, and restores `~/Library/Saved Application State` orphan detection.
 
 ## Highlights in v3.4.0
 

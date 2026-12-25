@@ -30,6 +30,7 @@ public struct ProcessTerminationResult: Sendable, Equatable {
 
 public enum ActivityInspector {
     struct Entry { let pid: Int32; let command: String }
+    struct EntryWithParent: Equatable { let pid: Int32; let ppid: Int32; let command: String }
     static func ensureUnattributedCacheStopped(namespace: String) throws {
         #if os(macOS)
         let output = try BoundedProcess.run("/bin/ps",arguments:["-ww","-axo","pid=,command="],timeout:3)
@@ -77,6 +78,46 @@ public enum ActivityInspector {
         guard seen.contains(ownPID) else { throw SweepError.incomplete("进程列表为空或不完整，运行状态未确认") }
         return entries
     }
+    static func processesWithParent(_ output: String, ownPID: Int32) throws -> [EntryWithParent] {
+        var entries: [EntryWithParent] = []; var seen = Set<Int32>()
+        for line in output.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            let fields = trimmed.split(maxSplits: 2, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard fields.count == 3,
+                  let pid = Int32(fields[0]), pid > 0,
+                  let ppid = Int32(fields[1]), ppid >= 0,
+                  seen.insert(pid).inserted,
+                  !fields[2].isEmpty, !fields[2].contains("\0"), !fields[2].contains("\r") else {
+                throw SweepError.incomplete("进程列表格式未确认")
+            }
+            entries.append(EntryWithParent(pid: pid, ppid: ppid, command: String(fields[2])))
+        }
+        guard seen.contains(ownPID) else { throw SweepError.incomplete("进程列表为空或不完整，运行状态未确认") }
+        return entries
+    }
+    static func ancestorPIDs(of pid: Int32, in entries: [EntryWithParent]) -> Set<Int32> {
+        let parentMap = Dictionary(entries.map { ($0.pid, $0.ppid) }, uniquingKeysWith: { first, _ in first })
+        var ancestors = Set<Int32>()
+        var current = pid
+        for _ in 0..<32 {
+            guard let parent = parentMap[current], parent > 1, !ancestors.contains(parent) else { break }
+            ancestors.insert(parent)
+            current = parent
+        }
+        return ancestors
+    }
+    private static func processHint(pid: Int32, command: String, localizedName: String? = nil) -> String {
+        let rawLabel: String
+        if let localizedName, !localizedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawLabel = localizedName
+        } else {
+            let firstToken = command.split(separator: " ", maxSplits: 1).first.map(String.init) ?? command
+            rawLabel = URL(fileURLWithPath: firstToken).lastPathComponent
+        }
+        let clean = String(rawLabel.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(48)).trimmingCharacters(in: .whitespaces)
+        let label = clean.isEmpty ? "未知进程" : clean
+        return "\(label)，PID \(pid)"
+    }
     static func ensureSystemServicesStopped(identifiers: [String], applicationPath: String?) throws {
         #if os(macOS)
         guard !identifiers.isEmpty, identifiers.count <= 33, identifiers.allSatisfy({ !$0.isEmpty }) else { throw SweepError.denied("系统后台依赖未确认") }
@@ -89,24 +130,31 @@ public enum ActivityInspector {
         guard let bundleID, !bundleID.isEmpty else { throw SweepError.denied("应用运行状态无法确认") }
         let identifiers = [bundleID] + additionalIdentifiers
         guard identifiers.count <= 33, identifiers.allSatisfy({ !$0.isEmpty }) else { throw SweepError.denied("关联组件标识未确认") }
-        let output = try BoundedProcess.run("/bin/ps", arguments: ["-ww", "-axo", "pid=,command="], timeout: 3)
+        let output = try BoundedProcess.run("/bin/ps", arguments: ["-ww", "-axo", "pid=,ppid=,command="], timeout: 3)
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        for entry in try processes(output, ownPID: ownPID) where entry.pid != ownPID {
+        let entries = try processesWithParent(output, ownPID: ownPID)
+        let ancestors = ancestorPIDs(of: ownPID, in: entries)
+        for entry in entries where entry.pid != ownPID {
             #if os(macOS)
             // An installed body path is unavailable during data recovery. The
             // public running-app identity also catches another launch location;
             // command names and paths alone cannot establish that it has stopped.
-            if let actual = NSRunningApplication(processIdentifier: entry.pid)?.bundleIdentifier?.lowercased(),
+            if let running = NSRunningApplication(processIdentifier: entry.pid),
+               let actual = running.bundleIdentifier?.lowercased(),
                identifiers.contains(where: { $0.hasSuffix(".") ? actual.hasPrefix($0.lowercased()) : actual == $0.lowercased() }) {
-                throw SweepError.denied("请先彻底关闭目标应用及关联后台组件，再重新核对；App Sweep 不会结束进程")
+                throw SweepError.denied("请先彻底关闭目标应用及关联后台组件（\(processHint(pid: entry.pid, command: entry.command, localizedName: running.localizedName))），再重新核对；App Sweep 不会结束进程")
             }
             #endif
             if identifiers.contains(where: { entry.command.contains($0) }) || (applicationPath != nil && entry.command.lowercased().contains(applicationPath!.lowercased())) {
+                // Exclude caller ancestor wrappers (e.g. `zsh -c "app-sweep uninstall-app ..."`)
+                // so CLI/agent invocations never self-block on their own command arguments.
+                // Running-app identity above still wins unconditionally.
+                if ancestors.contains(entry.pid) { continue }
                 // A privileged transfer sees its CLI caller's target operand.
                 // Only that freshly authenticated caller may be excluded from
                 // argument matching. Running-app identity above still wins.
                 if try inspectionProcess?(entry.pid) == true { continue }
-                throw SweepError.denied("请先彻底关闭目标应用及关联后台组件，再重新核对；App Sweep 不会结束进程")
+                throw SweepError.denied("请先彻底关闭目标应用及关联后台组件（\(processHint(pid: entry.pid, command: entry.command))），再重新核对；App Sweep 不会结束进程")
             }
         }
         // Background services may be registered without a visible process. Ambiguous registrations block execution.
@@ -163,11 +211,12 @@ public enum ActivityInspector {
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let parentPID = getppid()
-        guard let output = try? BoundedProcess.run("/bin/ps", arguments: ["-ww", "-axo", "pid=,command="], timeout: 3),
-              let entries = try? processes(output, ownPID: ownPID) else { return [] }
+        guard let output = try? BoundedProcess.run("/bin/ps", arguments: ["-ww", "-axo", "pid=,ppid=,command="], timeout: 3),
+              let entries = try? processesWithParent(output, ownPID: ownPID) else { return [] }
+        let ancestors = ancestorPIDs(of: ownPID, in: entries)
         let lowerAppPath = applicationPath?.lowercased()
         var matched: [RunningApplicationProcess] = []
-        for entry in entries where entry.pid != ownPID && entry.pid != parentPID {
+        for entry in entries where entry.pid != ownPID && entry.pid != parentPID && !ancestors.contains(entry.pid) {
             var isMatch = false
             var displayName: String?
             #if os(macOS)

@@ -36,10 +36,10 @@ struct AppSweepCommand {
             print(try NativePreferenceExport.encodedDomain(args[1]))
         #endif
         case "--version", "version":
-            print("App Sweep 3.4.0")
+            print("App Sweep 3.5.0")
         case "help", "--help", "-h":
             print("""
-            App Sweep 3.4.0 — 原生 macOS 安全清理、空间分析与维护套件（Human GUI + 100% Agent CLI）
+            App Sweep 3.5.0 — 原生 macOS 安全清理、空间分析与维护套件（Human GUI + 100% Agent CLI）
 
             智能体检与垃圾清理（默认 --dry-run 只读预览，支持 --json 结构化输出）：
               smart-care [--dry-run | --yes] [--trash] [--json]          一键全面体检 / 执行推荐清理与维护
@@ -53,8 +53,8 @@ struct AppSweepCommand {
             应用管理与完整卸载：
               apps [--all] [--json]                                      列出已安装应用（含版本、副本、运行与系统组件状态）
               stop-app --app PATH [--remove-helpers] [--yes] [--json]    检查或关停应用进程及 /Library 系统组件
-              uninstall-app --app PATH [--include-user-data] [--stop-processes] [--remove-helpers] [--yes] [--json]
-                                                                         一键完整卸载并自动清孤儿（移入恢复区可撤销）
+              uninstall-app --app PATH [--keep-user-data] [--stop-processes] [--remove-helpers] [--yes] [--json]
+                                                                         一键彻底卸载并同步清理独占残留（移入恢复区可撤销）
               slim --app PATH [--kind languages|architectures] [--keep zh-Hans,en] [--yes] [--json]
                                                                          应用多语言/多架构精简瘦身（可撤销）
               leftovers [--dry-run | --yes] [--trash] [--json]           自动扫描或清理已卸载应用孤儿残留

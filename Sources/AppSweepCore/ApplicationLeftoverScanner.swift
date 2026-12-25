@@ -49,6 +49,17 @@ public struct OrphanLeftoverItem: Identifiable, Sendable, Hashable, Codable {
     public let path: String
     public let locationTitle: String
     public let bytes: Int64
+
+    public var isUserDataLocation: Bool {
+        if path.contains("/Library/Application Support/CrashReporter/") { return false }
+        return path.contains("/Library/Application Support/")
+            || path.contains("/Library/Preferences/")
+            || path.contains("/Library/Containers/")
+            || path.contains("/Library/Group Containers/")
+            || path.contains("/Library/Application Scripts/")
+            || path.contains("/Library/HTTPStorages/")
+            || path.contains("/Library/WebKit/")
+    }
 }
 
 public struct OrphanLeftoverGroup: Identifiable, Sendable, Hashable, Codable {
@@ -57,6 +68,12 @@ public struct OrphanLeftoverGroup: Identifiable, Sendable, Hashable, Codable {
     public let displayName: String
     public let items: [OrphanLeftoverItem]
     public var totalBytes: Int64 { items.reduce(0) { $0 + $1.bytes } }
+
+    public init(bundleIdentifier: String, displayName: String, items: [OrphanLeftoverItem]) {
+        self.bundleIdentifier = bundleIdentifier
+        self.displayName = displayName
+        self.items = items
+    }
 }
 
 public struct AppResetResult: Sendable {
@@ -205,7 +222,7 @@ public actor ApplicationManagementService {
                 let lowerID = rawID.lowercased()
                 if isKnownInstalled(lowerID) { continue }
                 let fullPath = dir + "/" + name
-                if policy.protectedDenial(fullPath) != nil { continue }
+                if loc.relative != "/Library/Saved Application State", policy.protectedDenial(fullPath) != nil { continue }
                 guard seenPaths.insert(fullPath).inserted else { continue }
                 let bytes = DiskTreeScanner.quickPhysicalSize(path: fullPath, rootDevice: homeDev)
                 grouped[rawID, default: []].append(OrphanLeftoverItem(
@@ -284,22 +301,163 @@ public actor ApplicationManagementService {
             }
         }
 
-        return grouped.map { id, items in
-            let friendly = id.split(separator: ".").last.map(String.init) ?? id
+        return Self.mergeOrphanFamilies(grouped, isKnownInstalled: isKnownInstalled)
+    }
+
+    static func isGenericOrGeneratedSegment(_ rawSegment: String) -> Bool {
+        let lower = rawSegment.lowercased()
+        let genericSegments: Set<String> = [
+            "updater", "helper", "agent", "menu", "daemon", "service", "launcher",
+            "extension", "cli", "helpertool", "renderer", "plugin", "monitor",
+            "notifier", "sync", "widget", "client", "worker", "crashpad", "autoupdate",
+            "candidate", "prefs", "preferences", "settings",
+            "cache", "caches", "data", "state", "temp", "tmp", "log", "logs",
+            "crash", "diagnostic", "diagnostics", "crashreporter", "shipit", "squirrel",
+            "loginitem", "loginhelper", "share", "intent", "quicklook", "spotlight"
+        ]
+        if genericSegments.contains(lower) { return true }
+        if lower.count >= 6 && lower.allSatisfy({ $0.isASCII && $0.isHexDigit }) { return true }
+        if lower.range(of: #"(?:^|[^0-9])20\d{6}(?:[^0-9]|$)|(?:^|[^0-9])20\d{2}-\d{2}-\d{2}(?:[^0-9]|$)"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    static func friendlyDisplayName(for bundleIdentifier: String) -> String {
+        let parts = bundleIdentifier.split(separator: ".").map(String.init)
+        let candidate: String
+        if parts.count >= 4, !isGenericOrGeneratedSegment(parts[3]) {
+            candidate = parts[3]
+        } else if parts.count >= 3 {
+            candidate = parts[2]
+        } else {
+            candidate = parts.last ?? bundleIdentifier
+        }
+        guard !candidate.isEmpty else { return bundleIdentifier }
+        return candidate.prefix(1).uppercased() + candidate.dropFirst()
+    }
+
+    static func mergeOrphanFamilies(
+        _ rawGrouped: [String: [OrphanLeftoverItem]],
+        isKnownInstalled: (String) -> Bool = { _ in false }
+    ) -> [OrphanLeftoverGroup] {
+        let sorted = rawGrouped.sorted { lhs, rhs in
+            let lCount = lhs.key.split(separator: ".").count
+            let rCount = rhs.key.split(separator: ".").count
+            if lCount != rCount { return lCount < rCount }
+            return lhs.key.lowercased() < rhs.key.lowercased()
+        }
+        var merged: [String: [OrphanLeftoverItem]] = [:]
+        var lowerToCanonical: [String: String] = [:]
+
+        for (rawID, items) in sorted {
+            let parts = rawID.split(separator: ".").map(String.init)
+            var canonical: String?
+            if parts.count >= 4 {
+                for k in 3..<parts.count {
+                    let prefixLower = parts[0..<k].joined(separator: ".").lowercased()
+                    if let existing = lowerToCanonical[prefixLower] {
+                        canonical = existing
+                        break
+                    }
+                }
+            }
+            if canonical == nil, parts.count >= 4 {
+                let root3 = parts[0..<3].joined(separator: ".")
+                let lowerRoot3 = root3.lowercased()
+                if !isKnownInstalled(lowerRoot3),
+                   (parts.count >= 5 || isGenericOrGeneratedSegment(parts[3])) {
+                    canonical = lowerToCanonical[lowerRoot3] ?? root3
+                    lowerToCanonical[lowerRoot3] = canonical
+                }
+            }
+            let targetKey = canonical ?? rawID
+            lowerToCanonical[targetKey.lowercased()] = targetKey
+            merged[targetKey, default: []].append(contentsOf: items)
+        }
+
+        return merged.map { id, items in
+            var seen = Set<String>()
+            let unique = items.filter { seen.insert($0.path).inserted }.sorted { $0.bytes > $1.bytes }
             return OrphanLeftoverGroup(
                 bundleIdentifier: id,
-                displayName: friendly.prefix(1).uppercased() + friendly.dropFirst(),
-                items: items.sorted { $0.bytes > $1.bytes }
+                displayName: friendlyDisplayName(for: id),
+                items: unique
             )
         }
         .sorted { $0.totalBytes > $1.totalBytes }
     }
 
+    public static func crashReporterPlistPaths(forApplicationAt appPath: String, home: String) -> [String] {
+        guard !appPath.isEmpty, appPath.hasSuffix(".app") else { return [] }
+        let genericNames: Set<String> = [
+            "sh", "bash", "zsh", "python", "python3", "node", "npm", "ruby", "perl", "java",
+            "helper", "agent", "updater", "launcher", "worker", "service", "daemon", "cli", "app"
+        ]
+        var knownExecutables = Set<String>()
+        func record(_ raw: String?) {
+            guard let name = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  name.count >= 3,
+                  !name.contains("/"),
+                  !genericNames.contains(name.lowercased()) else { return }
+            knownExecutables.insert(name)
+        }
+
+        let fm = FileManager.default
+        if let info = try? AppInspector.metadata(appPath, component: false).0 {
+            record(info["CFBundleExecutable"] as? String)
+        }
+        let macOSDir = appPath + "/Contents/MacOS"
+        if let names = try? fm.contentsOfDirectory(atPath: macOSDir) {
+            for name in names {
+                let full = macOSDir + "/" + name
+                var st = stat()
+                if lstat(full, &st) == 0,
+                   (st.st_mode & S_IFMT) == S_IFREG,
+                   (st.st_mode & 0o111) != 0 {
+                    record(name)
+                }
+            }
+        }
+        for subDir in [
+            appPath + "/Contents/Helpers",
+            appPath + "/Contents/Library/LoginItems",
+            appPath + "/Contents/XPCServices"
+        ] {
+            guard let entries = try? fm.contentsOfDirectory(atPath: subDir) else { continue }
+            for entry in entries where entry.hasSuffix(".app") || entry.hasSuffix(".xpc") || entry.hasSuffix(".appex") {
+                if let info = try? AppInspector.metadata(subDir + "/" + entry, component: true).0 {
+                    record(info["CFBundleExecutable"] as? String)
+                }
+            }
+        }
+        guard !knownExecutables.isEmpty else { return [] }
+        let crashDir = home + "/Library/Application Support/CrashReporter"
+        guard let homeDev = try? SafeDirectory(path: home).ownIdentity.device,
+              let listed = FastDirectoryReader.list(crashDir),
+              listed.device == homeDev else { return [] }
+        var matches: [String] = []
+        for entry in listed.entries where entry.entry.device == homeDev && entry.entry.is_link == 0 {
+            let name = entry.name
+            guard name.hasSuffix(".plist") else { continue }
+            let base = String(name.dropLast(".plist".count))
+            guard let sep = base.lastIndex(of: "_") else { continue }
+            let stem = String(base[..<sep])
+            let uuidText = String(base[base.index(after: sep)...])
+            guard UUID(uuidString: uuidText) != nil,
+                  knownExecutables.contains(stem) else { continue }
+            matches.append(crashDir + "/" + name)
+        }
+        return matches.sorted()
+    }
+
     public func removeLeftoverPaths(_ paths: [String], disposition: CleanupDisposition = .directDelete) async throws -> DirectCleanupResult {
         guard policy.executionEnabled else { throw SweepError.denied(policy.limitation ?? "只读模式") }
         let home = policy.home
+        let crashReporterParent = home + "/Library/Application Support/CrashReporter"
         let allowedParents = [
             home + "/Library/Application Support",
+            crashReporterParent,
             home + "/Library/Caches",
             home + "/Library/Preferences",
             home + "/Library/Containers",
@@ -321,9 +479,21 @@ public actor ApplicationManagementService {
                 guard allowedParents.contains(parentPath) else {
                     throw SweepError.denied("残留路径不在允许的 ~/Library 子目录范围内")
                 }
-                let leaf = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+                let rawLeaf = URL(fileURLWithPath: path).lastPathComponent
+                let leaf = rawLeaf.lowercased()
                 guard !leaf.hasPrefix("com.apple."), !leaf.contains("appsweep"), !leaf.contains("app-sweep") else {
                     throw SweepError.denied("Apple 或本应用数据始终受保护")
+                }
+                if parentPath == crashReporterParent {
+                    guard leaf.hasSuffix(".plist") else {
+                        throw SweepError.denied("CrashReporter 仅允许清理精确匹配的 .plist 记录")
+                    }
+                    let base = String(rawLeaf.dropLast(".plist".count))
+                    guard let sep = base.lastIndex(of: "_"),
+                          base[..<sep].count >= 3,
+                          UUID(uuidString: String(base[base.index(after: sep)...])) != nil else {
+                        throw SweepError.denied("CrashReporter 文件名不符合 <可执行名>_<UUID>.plist 格式")
+                    }
                 }
                 let parent = try SafeDirectory(path: parentPath)
                 let id = try parent.identity(URL(fileURLWithPath: path).lastPathComponent)
@@ -365,12 +535,59 @@ public actor ApplicationManagementService {
         )
     }
 
+    /// Read-only preview of exclusive remnants that become orphaned immediately after
+    /// removing the specified application bundle (including sub-domain plists, Saved
+    /// Application State, Group Containers, LaunchAgents, and targeted CrashReporter plists).
+    public func previewLeftoversAfterUninstall(
+        bundleIdentifier: String,
+        applicationPath: String,
+        installedApps: [ApplicationIdentity]? = nil,
+        includeUserData: Bool = true,
+        excludingPaths: Set<String> = []
+    ) async throws -> [OrphanLeftoverItem] {
+        let target = bundleIdentifier.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty,
+              !target.hasPrefix("com.apple."),
+              target != "org.appsweep.app",
+              target != "com.fantasyce.appsweep",
+              !target.contains("appsweep") else {
+            return []
+        }
+        let allApps = installedApps ?? ((try? AppInspector.inventory(home: policy.home)) ?? [])
+        let remainingApps = allApps.filter { $0.path != applicationPath && !$0.path.hasPrefix(applicationPath + "/") }
+        let groups = try await scanOrphanLeftovers(installedApps: remainingApps)
+        var items = groups
+            .filter { group in
+                let gid = group.bundleIdentifier.lowercased()
+                return gid == target || gid.hasPrefix(target + ".")
+            }
+            .flatMap(\.items)
+        let libraryRoot = policy.home + "/Library"
+        let hasAnotherActiveCopy = remainingApps.contains {
+            !$0.path.isEmpty && !SafetyPolicy.contains(libraryRoot, $0.path) && $0.bundleIdentifier.lowercased() == target
+        }
+        if !hasAnotherActiveCopy, let homeDev = try? SafeDirectory(path: policy.home).ownIdentity.device {
+            for crashPath in Self.crashReporterPlistPaths(forApplicationAt: applicationPath, home: policy.home) {
+                let bytes = DiskTreeScanner.quickPhysicalSize(path: crashPath, rootDevice: homeDev)
+                items.append(OrphanLeftoverItem(id: UUID(), path: crashPath, locationTitle: "崩溃记录", bytes: bytes))
+            }
+        }
+        var seen = Set<String>()
+        return items
+            .filter { seen.insert($0.path).inserted }
+            .filter { !excludingPaths.contains($0.path) }
+            .filter { includeUserData || !$0.isUserDataLocation }
+            .sorted { $0.bytes > $1.bytes }
+    }
+
     /// Targeted post-uninstall cleanup: removes remaining exclusive orphan leftovers (including
     /// child bundle IDs and TeamID-prefixed Group Containers / Application Scripts) belonging ONLY
     /// to the just-uninstalled application.
     public func removeLeftoversForUninstalledApp(
         bundleIdentifier: String,
         installedApps: [ApplicationIdentity]? = nil,
+        includeUserData: Bool = true,
+        crashReporterPaths: [String] = [],
         disposition: CleanupDisposition = .moveToTrash
     ) async throws -> DirectCleanupResult {
         let target = bundleIdentifier.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -381,17 +598,32 @@ public actor ApplicationManagementService {
               !target.contains("appsweep") else {
             return DirectCleanupResult(disposition: disposition, removedItems: [], failedItems: [], freedBytes: 0, issue: nil)
         }
-        let groups = try await scanOrphanLeftovers(installedApps: installedApps)
-        let matchedPaths = groups
+        let effectiveApps = installedApps ?? ((try? AppInspector.inventory(home: policy.home)) ?? [])
+        let groups = try await scanOrphanLeftovers(installedApps: effectiveApps)
+        var matchedPaths = groups
             .filter { group in
                 let gid = group.bundleIdentifier.lowercased()
                 return gid == target || gid.hasPrefix(target + ".")
             }
-            .flatMap { $0.items.map(\.path) }
-        guard !matchedPaths.isEmpty else {
+            .flatMap(\.items)
+            .filter { includeUserData || !$0.isUserDataLocation }
+            .map(\.path)
+        let libraryRoot = policy.home + "/Library"
+        let hasAnotherActiveCopy = effectiveApps.contains {
+            !$0.path.isEmpty && !SafetyPolicy.contains(libraryRoot, $0.path) && $0.bundleIdentifier.lowercased() == target
+        }
+        if !hasAnotherActiveCopy && !crashReporterPaths.isEmpty {
+            let fm = FileManager.default
+            for crashPath in crashReporterPaths where fm.fileExists(atPath: crashPath) {
+                matchedPaths.append(crashPath)
+            }
+        }
+        var seen = Set<String>()
+        let uniquePaths = matchedPaths.filter { seen.insert($0).inserted }
+        guard !uniquePaths.isEmpty else {
             return DirectCleanupResult(disposition: disposition, removedItems: [], failedItems: [], freedBytes: 0, issue: nil)
         }
-        return try await removeLeftoverPaths(matchedPaths, disposition: disposition)
+        return try await removeLeftoverPaths(uniquePaths, disposition: disposition)
     }
 
     /// Resets a third-party application to its initial state by clearing its caches, preferences,

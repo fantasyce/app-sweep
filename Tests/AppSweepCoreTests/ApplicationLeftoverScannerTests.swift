@@ -1,6 +1,7 @@
 #if os(macOS)
 import XCTest
 @testable import AppSweepCore
+@testable import AppSweepApp
 
 final class ApplicationLeftoverScannerTests: XCTestCase {
     func testExtractOrphanBundleIDHandlesTeamPrefixGroupPrefixAndBinaryCookies() {
@@ -287,6 +288,187 @@ final class ApplicationLeftoverScannerTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: agentPlistPath))
         XCTAssertFalse(fm.fileExists(atPath: emptyScriptDir))
         XCTAssertFalse(fm.fileExists(atPath: updaterHTTP))
+    }
+
+    func testEnsureStoppedExcludesCallerAncestorChainButStillBlocksSiblingAndReportsProcess() throws {
+        let sample = """
+          100     1 /bin/zsh -c app-sweep scan --app "/Applications/Demo.app"
+          200   100 /bin/sh -c app-sweep scan --app "/Applications/Demo.app"
+          300   200 app-sweep scan --app "/Applications/Demo.app"
+          400   300 /bin/sh -c sleep 10 "/Applications/Demo.app"
+        """
+        let entries = try ActivityInspector.processesWithParent(sample, ownPID: 300)
+        XCTAssertEqual(entries.count, 4)
+        let ancestors = ActivityInspector.ancestorPIDs(of: 300, in: entries)
+        XCTAssertEqual(ancestors, Set([100, 200]))
+        XCTAssertFalse(ancestors.contains(300))
+        XCTAssertFalse(ancestors.contains(400))
+        XCTAssertFalse(ancestors.contains(1))
+
+        let fakeAppPath = "/tmp/FakeAppSweepEnsureStopped-\(UUID().uuidString).app"
+        let sibling = Process()
+        sibling.executableURL = URL(fileURLWithPath: "/bin/sh")
+        sibling.arguments = ["-c", "while :; do sleep 1; done", fakeAppPath]
+        try sibling.run()
+        defer {
+            if sibling.isRunning {
+                sibling.terminate()
+                sibling.waitUntilExit()
+            }
+        }
+        let pid = sibling.processIdentifier
+
+        do {
+            try ActivityInspector.ensureStopped(bundleID: "com.example.fakeensurestopped", applicationPath: fakeAppPath)
+            XCTFail("Unauthenticated sibling process referencing app path must still block ensureStopped")
+        } catch {
+            let msg = error.localizedDescription
+            XCTAssertTrue(msg.contains("PID \(pid)"), "Expected PID in denial message, got: \(msg)")
+            XCTAssertTrue(msg.contains("sh"), "Expected process name in denial message, got: \(msg)")
+        }
+        XCTAssertNoThrow(
+            try ActivityInspector.ensureStopped(
+                bundleID: "com.example.fakeensurestopped",
+                applicationPath: fakeAppPath,
+                inspectionProcess: { $0 == pid }
+            )
+        )
+    }
+
+    func testOrphanFamilyGroupingAndFriendlyDisplayName() async throws {
+        let f = try NativeAcceptanceTests.NativeFixture(); defer { try? f.clean() }
+        let fm = FileManager.default
+        let prefsDir = f.home + "/Library/Preferences"
+        try fm.createDirectory(atPath: prefsDir, withIntermediateDirectories: true)
+
+        let familyPlists = [
+            "app.example.assistant.plist",
+            "app.example.assistant.candidate.20260725t020100z-sample-run.plist",
+            "app.example.assistant.candidate.20260726t030100z-bbb-check.plist",
+            "app.example.assistant.candidate.20260727t040100z-ccc-check.plist",
+            "app.example.assistant.beginner-study.0000000000000001.plist",
+            "app.example.assistant.beginner-study.0000000000000002.plist"
+        ]
+        for file in familyPlists {
+            try Data("plist".utf8).write(to: URL(fileURLWithPath: prefsDir + "/" + file))
+        }
+        // Distinct 4-segment apps with no 3-segment anchor must stay separate
+        try Data("a".utf8).write(to: URL(fileURLWithPath: prefsDir + "/com.org.team.AlphaApp.plist"))
+        try Data("b".utf8).write(to: URL(fileURLWithPath: prefsDir + "/com.org.team.BetaApp.plist"))
+
+        let service = ApplicationManagementService(policy: SafetyPolicy(home: f.home, acceptedPlatform: true))
+        let groups = try await service.scanOrphanLeftovers(installedApps: [])
+
+        let family = try XCTUnwrap(groups.first { $0.bundleIdentifier == "app.example.assistant" })
+        XCTAssertEqual(family.displayName, "Assistant")
+        XCTAssertEqual(family.items.count, 6)
+        XCTAssertTrue(groups.contains { $0.bundleIdentifier == "com.org.team.AlphaApp" && $0.displayName == "AlphaApp" })
+        XCTAssertTrue(groups.contains { $0.bundleIdentifier == "com.org.team.BetaApp" && $0.displayName == "BetaApp" })
+
+        // Removing the main plist should still collapse the remaining sub-domain plists under the 3-segment root
+        try fm.removeItem(atPath: prefsDir + "/app.example.assistant.plist")
+        let fallbackGroups = try await service.scanOrphanLeftovers(installedApps: [])
+        let fallbackFamily = try XCTUnwrap(fallbackGroups.first { $0.bundleIdentifier == "app.example.assistant" })
+        XCTAssertEqual(fallbackFamily.displayName, "Assistant")
+        XCTAssertEqual(fallbackFamily.items.count, 5)
+
+        XCTAssertEqual(ApplicationManagementService.friendlyDisplayName(for: "com.macpaw.CleanMyMac5.Updater"), "CleanMyMac5")
+    }
+
+    func testPreviewAndPostUninstallLeftoverSweepIncludingCrashReporterAndKeepUserDataMode() async throws {
+        let f = try NativeAcceptanceTests.NativeFixture(); defer { try? f.clean() }
+        let fm = FileManager.default
+
+        let appPath = f.home + "/Applications/DemoAgent.app"
+        let macOSDir = appPath + "/Contents/MacOS"
+        try fm.createDirectory(atPath: macOSDir, withIntermediateDirectories: true)
+        let infoPlist: [String: Any] = [
+            "CFBundleIdentifier": "app.demo.agent",
+            "CFBundleName": "DemoAgent",
+            "CFBundleExecutable": "DemoAgent"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: appPath + "/Contents/Info.plist"))
+        let execPath = macOSDir + "/DemoAgent"
+        try Data("#!/bin/sh\n".utf8).write(to: URL(fileURLWithPath: execPath))
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execPath)
+
+        let cachesDir = f.home + "/Library/Caches/app.demo.agent"
+        let savedStateDir = f.home + "/Library/Saved Application State/app.demo.agent.savedState"
+        let prefsDir = f.home + "/Library/Preferences"
+        let crashDir = f.home + "/Library/Application Support/CrashReporter"
+        for dir in [cachesDir, savedStateDir, prefsDir, crashDir] {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+        try Data("c".utf8).write(to: URL(fileURLWithPath: cachesDir + "/cache.bin"))
+        try Data("s".utf8).write(to: URL(fileURLWithPath: savedStateDir + "/windows.plist"))
+        let mainPref = prefsDir + "/app.demo.agent.plist"
+        let subPref = prefsDir + "/app.demo.agent.candidate.001.plist"
+        try Data("p1".utf8).write(to: URL(fileURLWithPath: mainPref))
+        try Data("p2".utf8).write(to: URL(fileURLWithPath: subPref))
+        let appCrash = crashDir + "/DemoAgent_11111111-2222-3333-4444-555555555555.plist"
+        let nodeCrash = crashDir + "/node_11111111-2222-3333-4444-555555555555.plist"
+        try Data("crash".utf8).write(to: URL(fileURLWithPath: appCrash))
+        try Data("node".utf8).write(to: URL(fileURLWithPath: nodeCrash))
+
+        let matchedCrash = ApplicationManagementService.crashReporterPlistPaths(forApplicationAt: appPath, home: f.home)
+        XCTAssertEqual(matchedCrash, [appCrash])
+
+        let service = ApplicationManagementService(policy: SafetyPolicy(home: f.home, acceptedPlatform: true))
+        let installedApp = ApplicationIdentity(path: appPath, name: "DemoAgent", bundleIdentifier: "app.demo.agent", signed: false, protectedReason: nil)
+        let previewAll = try await service.previewLeftoversAfterUninstall(
+            bundleIdentifier: "app.demo.agent",
+            applicationPath: appPath,
+            installedApps: [installedApp],
+            includeUserData: true
+        )
+        XCTAssertEqual(Set(previewAll.map(\.path)), Set([cachesDir, savedStateDir, mainPref, subPref, appCrash]))
+
+        // If a second copy remains installed, preview must return empty
+        let duplicateCopy = ApplicationIdentity(path: "/Applications/DemoAgent.app", name: "DemoAgent", bundleIdentifier: "app.demo.agent", signed: false, protectedReason: nil)
+        let previewWithDuplicate = try await service.previewLeftoversAfterUninstall(
+            bundleIdentifier: "app.demo.agent",
+            applicationPath: appPath,
+            installedApps: [installedApp, duplicateCopy],
+            includeUserData: true
+        )
+        XCTAssertTrue(previewWithDuplicate.isEmpty)
+
+        // Keep-user-data mode removes only non-user-data leftovers (Caches, SavedState, CrashReporter)
+        let keepDataRes = try await service.removeLeftoversForUninstalledApp(
+            bundleIdentifier: "app.demo.agent",
+            installedApps: [],
+            includeUserData: false,
+            crashReporterPaths: matchedCrash,
+            disposition: .directDelete
+        )
+        XCTAssertEqual(keepDataRes.removedItems.count, 3)
+        XCTAssertFalse(fm.fileExists(atPath: cachesDir))
+        XCTAssertFalse(fm.fileExists(atPath: savedStateDir))
+        XCTAssertFalse(fm.fileExists(atPath: appCrash))
+        XCTAssertTrue(fm.fileExists(atPath: mainPref))
+        XCTAssertTrue(fm.fileExists(atPath: subPref))
+        XCTAssertTrue(fm.fileExists(atPath: nodeCrash))
+
+        // Thorough mode removes remaining user-data preferences while still protecting unrelated CrashReporter plists
+        let fullRes = try await service.removeLeftoversForUninstalledApp(
+            bundleIdentifier: "app.demo.agent",
+            installedApps: [],
+            includeUserData: true,
+            crashReporterPaths: matchedCrash,
+            disposition: .directDelete
+        )
+        XCTAssertEqual(fullRes.removedItems.count, 2)
+        XCTAssertFalse(fm.fileExists(atPath: mainPref))
+        XCTAssertFalse(fm.fileExists(atPath: subPref))
+        XCTAssertTrue(fm.fileExists(atPath: nodeCrash))
+    }
+
+    @MainActor
+    func testSweepStoreDefaultsIncludeUserDataOnlyInUninstallWorkspace() {
+        XCTAssertTrue(SweepStore.defaultIncludeUserData(for: .uninstall))
+        XCTAssertFalse(SweepStore.defaultIncludeUserData(for: .junk))
+        XCTAssertFalse(SweepStore.defaultIncludeUserData(for: .recovery))
     }
 }
 #endif

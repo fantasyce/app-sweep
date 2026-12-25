@@ -391,6 +391,13 @@ struct PlanSheet: View {
             if let issues = plan.retainedIssues, !issues.isEmpty {
                 Text("还有未确认范围，本次不会处理；不能视为已全部清理。").font(SketchFont.body(14)).foregroundColor(PaperPalette(scheme:scheme).secondary)
             }
+            if plan.items.contains(where: { $0.category == .application }), !store.activeUninstallLeftovers.isEmpty {
+                let extras = store.activeUninstallLeftovers
+                let extraBytes = extras.reduce(Int64(0)) { $0 + $1.bytes }
+                Text("卸载完成后还将自动移至废纸篓 \(extras.count) 项独占残留（\(byteText(extraBytes))），可在废纸篓中找回。")
+                    .font(SketchFont.body(13.5))
+                    .foregroundColor(PaperPalette(scheme: scheme).accent)
+            }
             ScrollView { VStack(alignment: .leading, spacing: 14) { ForEach(plan.items) { item in VStack(alignment: .leading, spacing: 4) { Text(item.category.title); Text(item.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled) } } }.frame(maxWidth: .infinity, alignment: .leading) }
             Text("执行前会重新检查身份、归属及运行状态；任一项未确认时停止。未验收的平台仅允许扫描。")
                 .foregroundColor(PaperPalette(scheme: scheme).secondary)
