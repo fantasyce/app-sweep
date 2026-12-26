@@ -338,6 +338,236 @@ import Darwin
     let (osaStatus, osaOut) = try InstalledPrivilegedHelperInspector.runInteractiveOsascript("return \"ok\"")
     try check(osaStatus == 0 && osaOut.trimmingCharacters(in: .whitespacesAndNewlines) == "ok", "Interactive osascript runner failed")
     print("PASS [v3-13] On-demand privileged helper discovery, label allowlist & interactive osascript runner verified")
+
+    // 14. Exact app-name ~/Library/Application Support/<AppName> (0700 + Unix domain socket) uninstall, recovery, purge & orphan leftovers
+    let petApp = f.home + "/Applications/PetLink.app"
+    let petID = "com.fantasyce.petlink"
+    try fm.createDirectory(atPath: petApp + "/Contents/MacOS", withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+    let petInfo: [String: Any] = [
+        "CFBundleIdentifier": petID,
+        "CFBundlePackageType": "APPL",
+        "CFBundleName": "PetLink",
+        "CFBundleDisplayName": "PetLink",
+        "CFBundleExecutable": "PetLink",
+        "CFBundleShortVersionString": "0.4.0"
+    ]
+    try PropertyListSerialization.data(fromPropertyList: petInfo, format: .xml, options: 0)
+        .write(to: URL(fileURLWithPath: petApp + "/Contents/Info.plist"))
+    try fm.copyItem(atPath: "/bin/sleep", toPath: petApp + "/Contents/MacOS/PetLink")
+    _ = try BoundedProcess.run("/usr/bin/codesign", arguments: ["--force", "--sign", "-", "--identifier", petID, petApp], timeout: 10)
+
+    let petSupport = f.home + "/Library/Application Support/PetLink"
+    let petSessionDir = petSupport + "/Identity/default"
+    try fm.createDirectory(atPath: petSessionDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: petSupport)
+    let sessionPayload = Data(repeating: 0x4B, count: 195)
+    try sessionPayload.write(to: URL(fileURLWithPath: petSessionDir + "/session"))
+    let sockPath = petSupport + "/agent-status.sock"
+    try createUnixSocket(at: sockPath)
+
+    let petPrefsDir = f.home + "/Library/Preferences"
+    try fm.createDirectory(atPath: petPrefsDir, withIntermediateDirectories: true)
+    try Data("dev".utf8).write(to: URL(fileURLWithPath: petPrefsDir + "/petlink-local-test-1.plist"))
+
+    let petReport = try await settledApplication(engine, app: petApp)
+    let petSupportCand = try checkUnwrap(
+        petReport.selectableCandidates(includeUserData: true).first { $0.path == petSupport },
+        "PetLink Application Support (0700 + socket) must be selectable in scanApplication"
+    )
+    try check(petSupportCand.userData && !petSupportCand.selectedByDefault, "PetLink support dir must be opt-in userData")
+    try check(
+        !petReport.selectableCandidates(includeUserData: false).contains { $0.path == petSupport },
+        "PetLink support dir must be excluded when includeUserData=false"
+    )
+    let devPrefHint = petReport.candidates.first { $0.path == petPrefsDir + "/petlink-local-test-1.plist" }
+    try check(devPrefHint != nil && devPrefHint?.allowed == false && devPrefHint?.category == .protected, "Non-reverse-DNS dev pref plist must surface only as read-only protected hint")
+
+    let petSelected = Set(petReport.selectableCandidates(includeUserData: true).map(\.id))
+    let petPlan = try await engine.makePlan(reportID: petReport.id, selected: petSelected, includeUserData: true)
+    let petIsolated = try await engine.execute(planID: petPlan.id)
+    try check(petIsolated.status == .isolated, "PetLink uninstall with 0700 + socket support dir failed: \(petIsolated.issue ?? "")")
+    try check(!fm.fileExists(atPath: petApp) && !fm.fileExists(atPath: petSupport), "PetLink app and support dir must be isolated")
+
+    let petRestored = try await engine.restore(batchID: petIsolated.id)
+    try check(petRestored.status == .restored, "PetLink restore failed: \(petRestored.entries.compactMap(\.message).joined(separator: "; "))")
+    try check(fm.fileExists(atPath: petSupport) && fm.fileExists(atPath: sockPath), "PetLink support dir and socket must restore intact")
+    try check(try Data(contentsOf: URL(fileURLWithPath: petSessionDir + "/session")) == sessionPayload, "Restored session bytes mismatch")
+
+    // Re-isolate and test purge with Unix socket inside recovery object
+    let petReport2 = try await settledApplication(engine, app: petApp)
+    let petPlan2 = try await engine.makePlan(reportID: petReport2.id, selected: Set(petReport2.selectableCandidates(includeUserData: true).map(\.id)), includeUserData: true)
+    let petIsolated2 = try await engine.execute(planID: petPlan2.id)
+    try check(petIsolated2.status == .isolated, "Second PetLink isolation failed: \(petIsolated2.issue ?? "")")
+    let petPurged = try await engine.purge(batchID: petIsolated2.id, confirmation: "永久清空 " + petIsolated2.id.uuidString)
+    try check(petPurged.status == .purged, "PetLink purge with socket failed: \(petPurged.issue ?? "")")
+
+    // Test orphan leftovers detection of ~/Library/Application Support/PetLink when app is gone
+    let petSubPref = petPrefsDir + "/com.fantasyce.petlink.avatar.plist"
+    try Data("sub".utf8).write(to: URL(fileURLWithPath: petSubPref))
+    try fm.createDirectory(atPath: petSessionDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: petSupport)
+    try sessionPayload.write(to: URL(fileURLWithPath: petSessionDir + "/session"))
+    try createUnixSocket(at: sockPath)
+    let unrelatedSystemDir = f.home + "/Library/Application Support/AddressBook"
+    let unrelatedCustomDir = f.home + "/Library/Application Support/SomeRandomUserFolder"
+    try fm.createDirectory(atPath: unrelatedSystemDir, withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: unrelatedCustomDir, withIntermediateDirectories: true)
+    let petOrphans = try await appMgmt.scanOrphanLeftovers(installedApps: [])
+    let petGroup = try checkUnwrap(petOrphans.first { $0.bundleIdentifier == petID }, "Orphan scanner must group ~/Library/Application Support/PetLink")
+    try check(petGroup.items.contains { $0.path == petSupport }, "Orphan group must include ~/Library/Application Support/PetLink")
+    let allOrphanPaths = Set(petOrphans.flatMap { $0.items.map(\.path) })
+    try check(!allOrphanPaths.contains(unrelatedSystemDir) && !allOrphanPaths.contains(unrelatedCustomDir), "Uncorroborated or protected support folders must never be flagged as orphans")
+    let petLeftClean = try await appMgmt.removeLeftoverPaths(petGroup.items.map(\.path), disposition: .directDelete)
+    try check(petLeftClean.removedItems.count == petGroup.items.count && !fm.fileExists(atPath: petSupport), "Leftover cleanup must remove 0700 + socket support dir")
+
+    // Test Recovery Vault corroboration when NO plist remains (only PetLink + Recovery Vault manifest)
+    try fm.createDirectory(atPath: petSessionDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: petSupport)
+    try sessionPayload.write(to: URL(fileURLWithPath: petSessionDir + "/session"))
+    try createUnixSocket(at: sockPath)
+    let vaultOrphans = try await appMgmt.scanOrphanLeftovers(installedApps: [])
+    let vaultGroup = try checkUnwrap(vaultOrphans.first { $0.bundleIdentifier == petID }, "Orphan scanner must corroborate ~/Library/Application Support/PetLink from Recovery Vault")
+    try check(vaultGroup.items.contains { $0.path == petSupport }, "Recovery-corroborated orphan group must include ~/Library/Application Support/PetLink")
+    _ = try await appMgmt.removeLeftoverPaths(vaultGroup.items.map(\.path), disposition: .directDelete)
+
+    // Test Keychain read-only advisory references
+    let mockKeychain: [[String: Any]] = [
+        [kSecAttrService as String: "com.fantasyce.petlink.avatar.default", kSecAttrAccount as String: "device-identity"],
+        [kSecAttrService as String: "com.fantasyce.petlink.avatar.qa038local", kSecAttrAccount as String: "device-identity"],
+        [kSecAttrService as String: "com.other.unrelated", kSecAttrAccount as String: "user"]
+    ]
+    let kcRefs = UninstallRelatedReferences.keychainReferences(identifier: petID, home: f.home, itemsProvider: { mockKeychain })
+    try check(kcRefs.count == 1 && kcRefs[0].category == .protected && kcRefs[0].title.contains("2 条"), "Keychain advisory reference must surface matching prefix items read-only")
+    print("PASS [v3-14] App-name Application Support (0700 + Unix socket) uninstall, restore, purge, orphan detection & Keychain advisory verified")
+
+    // [v3-15] Localized Electron app (InfoPlist.strings + app.asar.unpacked/package.json + SingletonLock/Socket)
+    // + case-insensitive ApplicationRecentDocuments/*.sfl4 + CLI symlinks + installer .pkg receipts
+    let elecID = "com.example.MixedElectronApp"
+    let elecApp = f.home + "/Applications/DemoElectron.app"
+    let elecLproj = elecApp + "/Contents/Resources/zh_CN.lproj"
+    let elecUnpacked = elecApp + "/Contents/Resources/app.asar.unpacked"
+    try fm.createDirectory(atPath: elecApp + "/Contents/MacOS", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: elecLproj, withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: elecUnpacked, withIntermediateDirectories: true)
+    let elecInfo: [String: Any] = [
+        "CFBundleIdentifier": elecID,
+        "CFBundlePackageType": "APPL",
+        "CFBundleName": "DemoElectron",
+        "CFBundleDisplayName": "DemoElectron",
+        "CFBundleExecutable": "DemoElectron",
+        "CFBundleShortVersionString": "2.0.0"
+    ]
+    try PropertyListSerialization.data(fromPropertyList: elecInfo, format: .xml, options: 0)
+        .write(to: URL(fileURLWithPath: elecApp + "/Contents/Info.plist"))
+    try Data("\"CFBundleDisplayName\" = \"本地化工具\";\n\"CFBundleName\" = \"本地化工具\";\n".utf8)
+        .write(to: URL(fileURLWithPath: elecLproj + "/InfoPlist.strings"))
+    try Data("{\"name\":\"本地化工具\",\"productName\":\"本地化工具\",\"appname\":\"demoelectron\"}".utf8)
+        .write(to: URL(fileURLWithPath: elecUnpacked + "/package.json"))
+    try fm.copyItem(atPath: "/bin/sleep", toPath: elecApp + "/Contents/MacOS/DemoElectron")
+    _ = try BoundedProcess.run("/usr/bin/codesign", arguments: ["--force", "--sign", "-", "--identifier", elecID, elecApp], timeout: 10)
+
+    let elecSupport = f.home + "/Library/Application Support/本地化工具"
+    try fm.createDirectory(atPath: elecSupport, withIntermediateDirectories: true)
+    try Data("cookies".utf8).write(to: URL(fileURLWithPath: elecSupport + "/Cookies"))
+    try fm.createSymbolicLink(atPath: elecSupport + "/SingletonLock", withDestinationPath: "host-99999")
+    try createUnixSocket(at: elecSupport + "/SingletonSocket")
+    let genericElectronDir = f.home + "/Library/Application Support/Electron"
+    try fm.createDirectory(atPath: genericElectronDir, withIntermediateDirectories: true)
+    try Data("keep".utf8).write(to: URL(fileURLWithPath: genericElectronDir + "/keep"))
+
+    let recentDir = ApplicationManagementService.recentDocumentsDirectory(home: f.home)
+    try fm.createDirectory(atPath: recentDir, withIntermediateDirectories: true)
+    let elecSFL = recentDir + "/com.example.mixedelectronapp.sfl4"
+    try Data("sfl4".utf8).write(to: URL(fileURLWithPath: elecSFL))
+    let appleSFL = recentDir + "/com.apple.preview.sfl4"
+    try Data("apple".utf8).write(to: URL(fileURLWithPath: appleSFL))
+
+    let binDir = f.home + "/.local/bin"
+    try fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+    let elecCLI = binDir + "/demo-electron-cli"
+    try fm.createSymbolicLink(atPath: elecCLI, withDestinationPath: elecApp + "/Contents/MacOS/DemoElectron")
+
+    let elecReport = try await settledApplication(engine, app: elecApp)
+    _ = try checkUnwrap(
+        elecReport.selectableCandidates(includeUserData: true).first { $0.path == elecSupport },
+        "Localized Electron Application Support dir with SingletonLock/Socket must be selectable"
+    )
+    try check(!elecReport.candidates.contains { $0.path == genericElectronDir }, "Generic Electron dir must never be claimed")
+
+    let elecPreview = try await appMgmt.previewLeftoversAfterUninstall(
+        bundleIdentifier: elecID,
+        applicationPath: elecApp,
+        installedApps: [ApplicationIdentity(path: elecApp, name: "DemoElectron", bundleIdentifier: elecID, signed: true, protectedReason: nil)],
+        includeUserData: true,
+        excludingPaths: Set(elecReport.selectableCandidates(includeUserData: true).map(\.path)),
+        cliBinDirectories: [binDir]
+    )
+    let elecPreviewPaths = Set(elecPreview.map(\.path))
+    try check(elecPreviewPaths.contains(elecSFL) && elecPreviewPaths.contains(elecCLI), "Preview must include lowercase .sfl4 and user-writable CLI symlink")
+
+    let elecPlan = try await engine.makePlan(reportID: elecReport.id, selected: Set(elecReport.selectableCandidates(includeUserData: true).map(\.id)), includeUserData: true)
+    let elecIsolated = try await engine.execute(planID: elecPlan.id)
+    try check(elecIsolated.status == .isolated, "Localized Electron isolation failed: \(elecIsolated.issue ?? "")")
+    try check(!fm.fileExists(atPath: elecApp) && !fm.fileExists(atPath: elecSupport), "Localized Electron app and support dir must be isolated")
+
+    let elecSwept = try await appMgmt.removeLeftoversForUninstalledApp(
+        bundleIdentifier: elecID,
+        applicationPath: elecApp,
+        installedApps: [],
+        includeUserData: true,
+        cliBinDirectories: [binDir],
+        disposition: .directDelete
+    )
+    try check(!fm.fileExists(atPath: elecSFL), "Lowercase .sfl4 must be swept")
+    try check((try? fm.destinationOfSymbolicLink(atPath: elecCLI)) == nil, "User-writable CLI symlink must be unlinked")
+    try check(fm.fileExists(atPath: appleSFL), "Apple .sfl4 must remain protected")
+    try check(fm.fileExists(atPath: genericElectronDir), "Generic Electron dir must remain untouched")
+    try check(elecSwept.removedItems.count == 2, "Expected 2 swept remnants (.sfl4 + CLI symlink), got \(elecSwept.removedItems.count)")
+
+    // Verify external symlink inside SupportApplicationNameRule dir is rejected
+    let extTestApp = f.home + "/Applications/ExtLinkApp.app"
+    try fm.createDirectory(atPath: extTestApp + "/Contents/MacOS", withIntermediateDirectories: true)
+    try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.example.extlinkapp", "CFBundlePackageType": "APPL", "CFBundleName": "ExtLinkApp", "CFBundleExecutable": "ExtLinkApp"], format: .xml, options: 0)
+        .write(to: URL(fileURLWithPath: extTestApp + "/Contents/Info.plist"))
+    try fm.copyItem(atPath: "/bin/sleep", toPath: extTestApp + "/Contents/MacOS/ExtLinkApp")
+    _ = try BoundedProcess.run("/usr/bin/codesign", arguments: ["--force", "--sign", "-", "--identifier", "com.example.extlinkapp", extTestApp], timeout: 10)
+    let extSupport = f.home + "/Library/Application Support/ExtLinkApp"
+    let outsideFile = f.home + "/must-keep-outside.txt"
+    try Data("safe".utf8).write(to: URL(fileURLWithPath: outsideFile))
+    try fm.createDirectory(atPath: extSupport, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(atPath: extSupport + "/alien", withDestinationPath: outsideFile)
+    let extReport = try await settledApplication(engine, app: extTestApp)
+    let extCand = try checkUnwrap(extReport.candidates.first { $0.path == extSupport }, "Support dir with external symlink should be reported")
+    try check(!extCand.allowed, "Support dir with external symlink MUST be rejected")
+    try check(try String(contentsOfFile: outsideFile, encoding: .utf8) == "safe", "External symlink target must remain intact")
+    print("PASS [v3-15] Localized Electron userData, SingletonLock/Socket, .sfl4, CLI symlink & external-link guard verified")
+}
+
+private func createUnixSocket(at path: String) throws {
+    let url = URL(fileURLWithPath: path)
+    let parent = url.deletingLastPathComponent().path
+    let leaf = url.lastPathComponent
+    let savedCwd = Darwin.open(".", O_RDONLY | O_DIRECTORY)
+    guard savedCwd >= 0 else { throw CheckFailure("open cwd failed: \(errno)") }
+    defer { _ = Darwin.fchdir(savedCwd); Darwin.close(savedCwd) }
+    guard Darwin.chdir(parent) == 0 else { throw CheckFailure("chdir failed: \(errno)") }
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw CheckFailure("socket() failed: \(errno)") }
+    defer { Darwin.close(fd) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(leaf.utf8CString)
+    guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw CheckFailure("socket path too long") }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        for (i, b) in bytes.enumerated() { raw[i] = UInt8(bitPattern: b) }
+    }
+    let len = socklen_t(MemoryLayout<sa_family_t>.size + bytes.count)
+    let rc = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(fd, $0, len)
+        }
+    }
+    guard rc == 0 else { throw CheckFailure("bind() socket failed: \(errno)") }
 }
 
 private func checkUnwrap<T>(_ value: T?, _ message: String) throws -> T {

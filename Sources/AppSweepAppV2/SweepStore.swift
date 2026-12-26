@@ -696,6 +696,7 @@ final class SweepStore: ObservableObject {
                         do {
                             let extra = try await mgmt.removeLeftoversForUninstalledApp(
                                 bundleIdentifier: bid,
+                                applicationPath: app.path,
                                 installedApps: self.apps,
                                 includeUserData: plan.includeUserData,
                                 crashReporterPaths: capturedCrashPaths,
@@ -1239,12 +1240,14 @@ final class SweepStore: ObservableObject {
     }
 
     func removeOrphanLeftovers(_ paths: [String]) {
-        guard !leftoversBusy, !paths.isEmpty else { return }
+        let adminPaths = Set(orphanLeftovers.flatMap(\.items).filter(\.requiresAdmin).map(\.path))
+        let safePaths = paths.filter { !adminPaths.contains($0) }
+        guard !leftoversBusy, !safePaths.isEmpty else { return }
         leftoversBusy = true
         let disp = tierADisposition
         Task {
             do {
-                let res = try await self.appManager.removeLeftoverPaths(paths, disposition: disp)
+                let res = try await self.appManager.removeLeftoverPaths(safePaths, disposition: disp)
                 self.completionNotice = "已清理 \(res.removedItems.count) 项孤儿残留，释放 \(byteText(res.freedBytes))"
                 if let issue = res.issue { self.message = issue; self.error = true }
                 self.orphanLeftovers = try await self.appManager.scanOrphanLeftovers(installedApps: self.apps.isEmpty ? nil : self.apps)

@@ -1,6 +1,13 @@
-# App Sweep 3.5.0
+# App Sweep 3.6.0
 
 A native macOS cleaning, storage-analysis, maintenance, and uninstallation suite built with Swift 6, SwiftUI, and hardened C filesystem safety (`CFSafety`) — 100% local, open source, and zero telemetry.
+
+## Highlights in v3.6.0
+
+- **Generic App-Name & Localized/Electron `Application Support` Coverage (`support-app-name-v1`)**: Discovers `~/Library/Application Support/<AppName>` folders from standard bundle sources — `.app` stem, `Info.plist`, `*.lproj/InfoPlist.strings`, and Electron `package.json` (unpacked and packed `app.asar` header) — while strictly protecting generic/framework names (such as `Electron`, vendor roots, and system directories), rejecting duplicate/conflicting owners, and blocking external symlinks. Supports `0700` directories, single-link Unix domain sockets (`S_IFSOCK`), Chromium `SingletonLock`/`SingletonCookie`/`SingletonSocket` sentinels, and large `.managedData` recovery trees.
+- **Case-Insensitive `ApplicationRecentDocuments/*.sfl*` & Corroborated Orphan Families**: Scans and cleans orphaned third-party `.sfl*` recent-document records with case-insensitive bundle ID matching and family merging (while protecting `com.apple.*` and `org.appsweep.*`), and corroborates non-reverse-DNS `Application Support/<AppName>` directories from existing orphan groups, Recovery Vault manifests (including isolated `.app` localized/Electron names), and orphaned `CrashReporter` entries.
+- **CLI Symlink & macOS Installer `.pkg` Receipt Inspectors**: Scans `/usr/local/bin`, `/opt/homebrew/bin`, and `~/.local/bin` for symlinks resolving inside uninstalled `.app` bundles (automatically unlinking user-writable links and reporting root-owned links with exact `sudo rm -f` commands), and cross-references `/private/var/db/receipts/*.plist` + `*.bom` to surface `PackageIdentifier` and exclusive `sudo pkgutil --forget` advisories (plus opt-in elevation via `--remove-helpers`).
+- **Read-Only Keychain & Developer Preference Advisories**: Safely queries `login.keychain-db` attributes only (zero password prompts, zero silent deletion) for generic password entries matching the uninstalled bundle ID prefix, and reports non-reverse-DNS custom preference plists (`<stem>-*.plist` / `<stem>_*.plist`) as read-only hints.
 
 ## Highlights in v3.5.0
 

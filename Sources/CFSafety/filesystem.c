@@ -106,6 +106,7 @@ int as_directory_entries(int fd,void *output,size_t capacity,size_t maximum,size
 }
 int as_is_regular(const ASIdentity *s){return S_ISREG(s->mode);}
 int as_is_link(const ASIdentity *s){return S_ISLNK(s->mode);}
+static int as_is_socket(const ASIdentity *s){return S_ISSOCK(s->mode);}
 int as_private_descriptor(int fd) {
  struct stat s;if(fstat(fd,&s)||s.st_uid!=geteuid()||(s.st_mode&077)||(!S_ISDIR(s.st_mode)&&!S_ISREG(s.st_mode)))return 0;
 #ifdef __APPLE__
@@ -320,7 +321,7 @@ static void update_link_group(ASLinkContext *context,const ASIdentity *identity)
   *found=*identity;
  }
 }
-static int remove_tree(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count,const char *prefix,size_t *visited,unsigned depth,ASLinkContext *links) {
+static int remove_tree(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count,const char *prefix,size_t *visited,unsigned depth,ASLinkContext *links,int allow_sockets) {
  if(depth>128){errno=ELOOP;return -1;}
  ASIdentity now;if(as_identity_at(dir,name,&now)||!same(&now,expected)){errno=ESTALE;return -1;}
  if(as_is_link(&now)){errno=EPERM;return -1;}
@@ -338,13 +339,14 @@ static int remove_tree(int dir,const char *name,const ASIdentity *expected,const
    (*visited)++;
    // Internal app symlinks are removed as links; targets are never accessed.
    if(as_is_link(&child)){if(unlinkat(fd,entry->d_name,0)){result=-1;break;}}
-   else if(remove_tree(fd,entry->d_name,&known->identity,contents,count,relative,visited,depth+1,links)){result=-1;break;}
+   else if(remove_tree(fd,entry->d_name,&known->identity,contents,count,relative,visited,depth+1,links,allow_sockets)){result=-1;break;}
    errno=0;
   }
   if(errno)result=-1;closedir(entries);close(fd);if(result)return -1;
   ASIdentity final;if(as_identity_at(dir,name,&final)||final.device!=now.device||final.inode!=now.inode||final.owner!=now.owner||final.mode!=now.mode){errno=ESTALE;return -1;}
   if(unlinkat(dir,name,AT_REMOVEDIR))return -1;return fsync(dir);
  }
+ if(allow_sockets && as_is_socket(&now) && now.links==1){if(unlinkat(dir,name,0))return -1;return fsync(dir);}
  if(!as_is_regular(&now)||(!links&&now.links!=1)||now.links<1){errno=EPERM;return -1;}
  if(!links){if(unlinkat(dir,name,0))return -1;return fsync(dir);}
  int fd=openat(dir,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(fd<0)return -1;
@@ -356,7 +358,7 @@ static int remove_tree(int dir,const char *name,const ASIdentity *expected,const
  update_link_group(links,&after);
  return fsync(dir);
 }
-static int remove_verified_impl(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count,int allow_links) {
+static int remove_verified_impl(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count,int allow_links,int allow_sockets) {
  if(!simple(name)||!expected||count>1000000||(count&&!contents)||(as_is_regular(expected)&&count)){errno=EINVAL;return -1;}
  if(allow_links==2&&!as_is_directory(expected)){errno=EPERM;return -1;}
  ASVerifiedEntry *sorted=count?malloc(count*sizeof(*sorted)):NULL;
@@ -390,13 +392,14 @@ static int remove_verified_impl(int dir,const char *name,const ASIdentity *expec
   if(!valid){free(context.references);free(sorted);errno=EPERM;return -1;}i=end;
  }
  if(as_is_regular(expected)&&expected->links!=1){free(context.references);free(sorted);errno=EPERM;return -1;}
- size_t visited=0;int result=remove_tree(dir,name,expected,sorted,count,"",&visited,0,allow_links?&context:NULL);
+ size_t visited=0;int result=remove_tree(dir,name,expected,sorted,count,"",&visited,0,allow_links?&context:NULL,allow_sockets);
  free(context.references);
  free(sorted);if(!result&&visited!=count){errno=ESTALE;return -1;}return result;
 }
-int as_remove_verified(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count) { return remove_verified_impl(dir,name,expected,contents,count,0); }
-int as_remove_verified_contained_links(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count) { return remove_verified_impl(dir,name,expected,contents,count,1); }
-int as_remove_verified_application_links(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count) { return remove_verified_impl(dir,name,expected,contents,count,2); }
+int as_remove_verified(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count) { return remove_verified_impl(dir,name,expected,contents,count,0,0); }
+int as_remove_verified_with_sockets(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count) { return remove_verified_impl(dir,name,expected,contents,count,0,1); }
+int as_remove_verified_contained_links(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count) { return remove_verified_impl(dir,name,expected,contents,count,1,0); }
+int as_remove_verified_application_links(int dir,const char *name,const ASIdentity *expected,const ASVerifiedEntry *contents,size_t count) { return remove_verified_impl(dir,name,expected,contents,count,2,0); }
 uint64_t as_available_bytes(int fd){struct statvfs s;if(fstatvfs(fd,&s))return 0;return (uint64_t)s.f_bavail*s.f_frsize;}
 uint32_t as_current_uid(void){return geteuid();}
 int as_account_home_directory(uint32_t uid,char *output,size_t capacity){

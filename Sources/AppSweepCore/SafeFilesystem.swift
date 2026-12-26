@@ -48,6 +48,7 @@ struct FileSnapshot: Sendable {
     // Whole signed bundles are renamed/unlinked, never edited through an alias.
     // This capability is in-process only; decoded reports cannot request it.
     var allowApplicationHardLinks: Bool = false
+    var allowSockets: Bool = false
     var hardLinkContext: HardLinkContext? = nil
     /// In-process scan commitment for service-managed files. It is never
     /// accepted from a decoded report and does not relax ordinary file moves.
@@ -170,7 +171,7 @@ enum SafeFilesystem {
         if errno == ENOENT { return false }
         throw SweepError.filesystem("文件存在性未确认：" + path)
     }
-    static func snapshot(_ path: String, allowInternalLinks: Bool = false, purpose: SnapshotPurpose = .ordinary, allowInternalHardLinks: Bool = false, reportRootChanges: Bool = false, allowApplicationHardLinks: Bool = false) throws -> FileSnapshot {
+    static func snapshot(_ path: String, allowInternalLinks: Bool = false, purpose: SnapshotPurpose = .ordinary, allowInternalHardLinks: Bool = false, reportRootChanges: Bool = false, allowApplicationHardLinks: Bool = false, allowSockets: Bool = false) throws -> FileSnapshot {
         guard canonicalPOSIXSpelling(path) else { throw SweepError.denied("非规范路径") }
         let url = URL(fileURLWithPath: path)
         let parentPath = url.deletingLastPathComponent().path
@@ -199,12 +200,13 @@ enum SafeFilesystem {
                     guard Date() < deadline else { throw SweepError.incomplete("扫描超时，不能执行") }
                     let child = try handle.identity(name)
                     guard child.sameVolume(as:identity) else { throw SweepError.denied("跨卷或挂载点") }
-                    guard child.isDirectory || child.isLink || (child.mode & 0o170000 == 0o100000 && (child.links == 1 || allowInternalHardLinks || allowApplicationHardLinks)) else { throw SweepError.denied("特殊文件或异常硬链接") }
+                    let isAllowedSocket = allowSockets && (child.mode & 0o170000 == 0o140000) && child.links == 1
+                    guard child.isDirectory || child.isLink || isAllowedSocket || (child.mode & 0o170000 == 0o100000 && (child.links == 1 || allowInternalHardLinks || allowApplicationHardLinks)) else { throw SweepError.denied("特殊文件或异常硬链接") }
                     guard !child.isLink || allowInternalLinks else { throw SweepError.denied("目录内含符号链接") }
                     let full = directory + "/" + name
                     tree.append(TreeEntry(relative: String(full.dropFirst(path.count + 1)), identity: child))
                     if child.isDirectory { pending.append(full) }
-                    else if !child.isLink, !(allowInternalHardLinks || allowApplicationHardLinks) || measured.insert(ContainedHardLinks.key(child)).inserted { bytes += max(0, child.size) }
+                    else if !child.isLink && !isAllowedSocket, !(allowInternalHardLinks || allowApplicationHardLinks) || measured.insert(ContainedHardLinks.key(child)).inserted { bytes += max(0, child.size) }
                     guard tree.count <= purpose.maximumEntries else { throw SweepError.incomplete("扫描截断，不能执行") }
                 }
             }
@@ -225,7 +227,7 @@ enum SafeFilesystem {
         }
         guard final == identity else { throw SweepError.stale("扫描过程中目标已改变") }
         if allowInternalHardLinks { try ContainedHardLinks.validate(tree) }
-        return FileSnapshot(path: path, identity: identity, ancestors: ancestors, tree: tree.sorted { $0.relative < $1.relative }, bytes: bytes, allowInternalLinks: allowInternalLinks, purpose: purpose, allowInternalHardLinks: allowInternalHardLinks && identity.isDirectory, allowApplicationHardLinks: allowApplicationHardLinks)
+        return FileSnapshot(path: path, identity: identity, ancestors: ancestors, tree: tree.sorted { $0.relative < $1.relative }, bytes: bytes, allowInternalLinks: allowInternalLinks, purpose: purpose, allowInternalHardLinks: allowInternalHardLinks && identity.isDirectory, allowApplicationHardLinks: allowApplicationHardLinks, allowSockets: allowSockets && identity.isDirectory)
     }
     static func fileSnapshot(_ path: String, in directory: FileSnapshot) throws -> FileSnapshot {
         if path == directory.path, !directory.identity.isDirectory { return try snapshot(path) }
@@ -246,7 +248,7 @@ enum SafeFilesystem {
             guard expected.tree.isEmpty, context.aliases.contains(expected.path), try ancestors(of: URL(fileURLWithPath: expected.path).deletingLastPathComponent().path) == expected.ancestors else { throw SweepError.stale("硬链接归档来源或祖先已改变") }
             return
         }
-        let current = try snapshot(expected.path, allowInternalLinks: expected.allowInternalLinks, purpose: expected.purpose, allowInternalHardLinks: expected.allowInternalHardLinks, reportRootChanges:reportRootChanges, allowApplicationHardLinks: expected.allowApplicationHardLinks)
+        let current = try snapshot(expected.path, allowInternalLinks: expected.allowInternalLinks, purpose: expected.purpose, allowInternalHardLinks: expected.allowInternalHardLinks, reportRootChanges:reportRootChanges, allowApplicationHardLinks: expected.allowApplicationHardLinks, allowSockets: expected.allowSockets)
         if reportRootChanges, current.identity != expected.identity, current.identity.sameObject(as:expected.identity),
            current.ancestors == expected.ancestors, current.tree == expected.tree {
             throw SnapshotRootChange(path:expected.path,before:expected.identity,after:current.identity)
@@ -270,10 +272,10 @@ enum SafeFilesystem {
         var native = snapshot.identity.native
         let result = as_move_exclusive(source.fd, url.lastPathComponent, target.fd, name, &native)
         guard result == 0 else { throw SweepError.filesystem(result == -2 ? "移动已发生，但持久化状态未确认，需要恢复" : "移动失败、身份改变或目标冲突") }
-        let moved = try Self.snapshot(target.path + "/" + name, allowInternalLinks: snapshot.allowInternalLinks, purpose: snapshot.purpose, allowInternalHardLinks: snapshot.allowInternalHardLinks, allowApplicationHardLinks: snapshot.allowApplicationHardLinks)
+        let moved = try Self.snapshot(target.path + "/" + name, allowInternalLinks: snapshot.allowInternalLinks, purpose: snapshot.purpose, allowInternalHardLinks: snapshot.allowInternalHardLinks, allowApplicationHardLinks: snapshot.allowApplicationHardLinks, allowSockets: snapshot.allowSockets)
         guard moved.identity.sameObject(as: snapshot.identity), moved.tree == snapshot.tree else { throw SweepError.stale("移动后对象或内容核对失败") }
     }
-    static func removeVerified(in directory: SafeDirectory, name: String, identity: FileIdentity, contents: [TreeEntry], allowInternalHardLinks: Bool = false, allowApplicationHardLinks: Bool = false) -> Bool {
+    static func removeVerified(in directory: SafeDirectory, name: String, identity: FileIdentity, contents: [TreeEntry], allowInternalHardLinks: Bool = false, allowApplicationHardLinks: Bool = false, allowSockets: Bool = false) -> Bool {
         if allowApplicationHardLinks {
             guard !allowInternalHardLinks, let verified = try? snapshot(directory.path + "/" + name, allowInternalLinks: true, purpose: .application, allowApplicationHardLinks: true),
                   verified.identity == identity, verified.tree == contents else { return false }
@@ -286,6 +288,7 @@ enum SafeFilesystem {
         return entries.withUnsafeBufferPointer {
             if allowApplicationHardLinks { return as_remove_verified_application_links(directory.fd, name, &expected, $0.baseAddress, $0.count) == 0 }
             if allowInternalHardLinks { return as_remove_verified_contained_links(directory.fd, name, &expected, $0.baseAddress, $0.count) == 0 }
+            if allowSockets { return as_remove_verified_with_sockets(directory.fd, name, &expected, $0.baseAddress, $0.count) == 0 }
             return as_remove_verified(directory.fd, name, &expected, $0.baseAddress, $0.count) == 0
         }
     }

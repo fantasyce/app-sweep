@@ -112,6 +112,10 @@ public struct SafetyPolicy: Sendable {
             return category == .development && ToolCacheCatalog.entries(home: home).contains { Self.contains($0.path, path) }
                 ? nil : "不是已登记的只读工具发现位置"
         }
+        if rule == SupportApplicationNameRule.name {
+            return category == .userData && SupportApplicationNameRule.structuralMatch(path: path, home: home)
+                ? nil : "不是已登记的独占应用名称资料目录"
+        }
         if rule == ApplicationStorageRule.name {
             let leaf = URL(fileURLWithPath: path).lastPathComponent
             let identifier = leaf.hasSuffix(".binarycookies") ? String(leaf.dropLast(".binarycookies".count)) : leaf

@@ -32,7 +32,7 @@ public actor SweepEngine {
         if #available(macOS 14.0, *), let filesystemExecutor { return filesystemExecutor.asUnownedSerialExecutor() }
         return legacyFilesystemExecutor.unownedExecutor
     }
-    public static let ruleVersion = "2.1.0-parity-54"
+    public static let ruleVersion = "2.1.0-parity-55"
     public static func previewLegacyReport(_ path: String) throws -> Data {
         let json = try JSONSerialization.jsonObject(with: SafeFilesystem.readMetadata(path, maximumBytes: 16 * 1024 * 1024))
         return try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
@@ -352,6 +352,11 @@ public actor SweepEngine {
         if item.rule == SupportDomainRule.name {
             try ChromiumCacheRule.verifyNoRuntimeOverlap(identifier:identifier,inventory:ownerInventory)
             try SupportDomainRule.verify(path: item.path, home: policy.home, identifier: identifier)
+        }
+        if item.rule == SupportApplicationNameRule.name {
+            try ChromiumCacheRule.verifyNoRuntimeOverlap(identifier: identifier, inventory: ownerInventory)
+            try SupportApplicationNameRule.verifyOwner(application: originalApp, identifier: identifier, path: item.path, home: policy.home, inventory: ownerInventory, signaturePath: isolatedApplication)
+            try SupportApplicationNameRule.verify(path: item.path, home: policy.home, identifier: identifier)
         }
         if item.rule == ApplicationStorageRule.name {
             guard item.category == .userData, item.component == nil else { throw SweepError.denied("网页资料不能借用其他规则归属") }
@@ -769,7 +774,7 @@ public actor SweepEngine {
                 guard entry.state == .moved, let expected = entry.isolatedIdentity else { throw SweepError.denied("恢复对象状态未确认") }
                 let path = objects.path + "/" + entry.id.uuidString
                 if try SafeFilesystem.presence(path) {
-                    let snapshot = try SafeFilesystem.snapshot(path, allowInternalLinks: entry.original.category == .application || [ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,DownloadCacheRule.builderName,AIStorageRule.name].contains(entry.original.rule), purpose: entry.original.category == .application ? .application : ([DeviceBackupRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name].contains(entry.original.rule) ? .managedData : .ordinary), allowInternalHardLinks: CacheArchive.supports(entry.original.rule), allowApplicationHardLinks: entry.original.category == .application)
+                    let snapshot = try Self.recoverySnapshot(path: path, original: entry.original)
                     guard snapshot.identity == expected, try entry.matchesContents(snapshot) else { throw SweepError.stale("恢复对象已改变，不能永久清空") }
                     if AdditionalCleanupRule.names.contains(entry.original.rule) { try AdditionalCleanupRule.verifyContents(snapshot, original: entry.original, home: policy.home) }
                     if entry.original.rule == DeviceBackupRule.name { try DeviceBackupRule.verifyTree(snapshot) }
@@ -803,7 +808,7 @@ public actor SweepEngine {
                     try verifyApplicationAgentPurgeOwner(entry,manifest:manifest,objects:objects)
                 }
                 for (directory, expected) in targets[index] {
-                    let current = try SafeFilesystem.snapshot(expected.path, allowInternalLinks: entry.original.category == .application || [ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,DownloadCacheRule.builderName,AIStorageRule.name].contains(entry.original.rule), purpose: entry.original.category == .application ? .application : ([DeviceBackupRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name].contains(entry.original.rule) ? .managedData : .ordinary), allowInternalHardLinks: CacheArchive.supports(entry.original.rule), allowApplicationHardLinks: entry.original.category == .application)
+                    let current = try Self.recoverySnapshot(path: expected.path, original: entry.original, allowSocketsInObjectDir: directory.path == objects.path)
                     if AdditionalCleanupRule.names.contains(entry.original.rule) { try AdditionalCleanupRule.verifyContents(current, original: entry.original, home: policy.home) }
                     if entry.original.rule == DeviceBackupRule.name { try DeviceBackupRule.verifyTree(current) }
                     guard current.identity == expected.identity, current.tree == expected.tree else { throw SweepError.stale("清空前对象或内容已改变") }
@@ -828,7 +833,7 @@ public actor SweepEngine {
                     continue
                 }
                 #endif
-                guard SafeFilesystem.removeVerified(in: directory, name: manifest.entries[index].id.uuidString, identity: expected.identity, contents: expected.tree, allowInternalHardLinks: expected.allowInternalHardLinks, allowApplicationHardLinks: expected.allowApplicationHardLinks) else {
+                guard SafeFilesystem.removeVerified(in: directory, name: manifest.entries[index].id.uuidString, identity: expected.identity, contents: expected.tree, allowInternalHardLinks: expected.allowInternalHardLinks, allowApplicationHardLinks: expected.allowApplicationHardLinks, allowSockets: expected.allowSockets) else {
                     manifest.status = .needsAttention; manifest.issue = "永久清空未完成，停止后续处理"; try persist(manifest, in: batch); return manifest
                 }
             }
@@ -998,6 +1003,8 @@ public actor SweepEngine {
             return ((item.identity?.mode ?? 0) & 0o170000) == 0o100000 && item.identity?.owner == as_current_uid() && item.identity?.links == 1 && item.path == policy.home + "/Library/Preferences/" + identifier + ".plist" && item.applicationPath != nil
         case (SupportDomainRule.name, .userData):
             return item.identity?.isDirectory == true && item.identity?.owner == as_current_uid() && SupportDomainRule.matches(path: item.path, home: policy.home, identifier: identifier)
+        case (SupportApplicationNameRule.name, .userData):
+            return item.identity?.isDirectory == true && item.identity?.owner == as_current_uid() && item.applicationPath != nil && SupportApplicationNameRule.matches(path: item.path, home: policy.home, identifier: identifier)
         case (ApplicationStorageRule.name, .userData):
             return item.applicationPath != nil && item.component == nil && item.identity?.owner == as_current_uid()
                 && item.identity.map { ApplicationStorageRule.kindMatches($0, path: item.path) } == true
@@ -1104,12 +1111,12 @@ public actor SweepEngine {
                 guard result.entries.contains(where:{$0.original.category == .application && $0.original.path == entry.original.applicationPath && $0.original.bundleIdentifier == entry.original.bundleIdentifier}),
                       entry.contents.allSatisfy({$0.identity.owner == as_current_uid()}),!SupportDomainRule.containsProtectedContent(entry.contents.filter{!$0.identity.isLink}) else{throw SweepError.denied("容器恢复缺少同批主体或包含其他所有者/安全状态")}
             }
-            if ([SupportDomainRule.name,ChromiumProfileRule.name,NamedApplicationRule.dataName,ApplicationStorageRule.name] + CacheArchive.rules).contains(entry.original.rule) {
+            if ([SupportDomainRule.name,SupportApplicationNameRule.name,ChromiumProfileRule.name,NamedApplicationRule.dataName,ApplicationStorageRule.name] + CacheArchive.rules).contains(entry.original.rule) {
                 guard entry.contents.allSatisfy({ $0.identity.owner == as_current_uid() }), !SupportDomainRule.containsProtectedContent(entry.contents) else { throw SweepError.denied("应用资料恢复清单包含其他所有者或安全状态") }
             }
             if let fingerprint = entry.treeFingerprint {
                 guard [2, 3, 5].contains(result.schemaVersion),
-                      ((entry.original.category == .application && [ChosenApplicationRule.largeName, SelectedApplicationRule.name].contains(entry.original.rule)) || (entry.original.category == .deviceBackup && entry.original.rule == DeviceBackupRule.name) || (entry.original.category == .userData && [ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name].contains(entry.original.rule))),
+                      ((entry.original.category == .application && [ChosenApplicationRule.largeName, SelectedApplicationRule.name].contains(entry.original.rule)) || (entry.original.category == .deviceBackup && entry.original.rule == DeviceBackupRule.name) || (entry.original.category == .userData && [SupportDomainRule.name,SupportApplicationNameRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name].contains(entry.original.rule))),
                       entry.original.identity?.isDirectory == true, entry.contents.isEmpty,
                       fingerprint.validLargeTree else { throw SweepError.denied("大型恢复对象摘要结构或版本无效") }
             }
@@ -1292,7 +1299,7 @@ public actor SweepEngine {
                         }
                     }
                     guard unchanged else { throw SweepError.stale("恢复对象身份或元数据已改变") }
-                    let snapshot = try SafeFilesystem.snapshot(objects.path + "/" + name, allowInternalLinks: entry.original.category == .application || [ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,DownloadCacheRule.builderName,AIStorageRule.name].contains(entry.original.rule), purpose: entry.original.category == .application ? .application : ([DeviceBackupRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name].contains(entry.original.rule) ? .managedData : .ordinary), allowInternalHardLinks: CacheArchive.supports(entry.original.rule), allowApplicationHardLinks: entry.original.category == .application)
+                    let snapshot = try Self.recoverySnapshot(path: objects.path + "/" + name, original: entry.original)
                     if entry.original.rule == ContainerDataRule.name,let id=entry.original.bundleIdentifier{try ContainerDataRule.verifyContents(snapshot,home:policy.home,identifier:id)}
                     if entry.reconstructedContents != nil {
                         guard try IndependentBackup.validatesReconstruction(snapshot, entry: entry, in: batch.existingPrivateChild(manifest.backupsDirectory)) else { throw SweepError.stale("重建字节与已登记独立归档不一致") }
@@ -1335,7 +1342,7 @@ public actor SweepEngine {
                     #endif
                 } else {
                     // Interrupted before isolation, or after restoration: only exact original identity can resolve it.
-                    let current = try SafeFilesystem.snapshot(original, allowInternalLinks: entry.original.category == .application || [ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,DownloadCacheRule.builderName,AIStorageRule.name].contains(entry.original.rule), purpose: entry.original.category == .application ? .application : ([DeviceBackupRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name].contains(entry.original.rule) ? .managedData : .ordinary), allowInternalHardLinks: CacheArchive.supports(entry.original.rule), allowApplicationHardLinks: entry.original.category == .application)
+                    let current = try Self.recoverySnapshot(path: original, original: entry.original)
                     guard let expected = entry.isolatedIdentity ?? entry.original.identity, current.identity.sameObject(as: expected), try entry.matchesRestorationContents(current) else {
                         if entry.backupDigest != nil { throw SweepError.denied("原路径已存在，不覆盖；独立备份仍保留") }
                         throw SweepError.stale("两端身份未确认，需要人工处理")
@@ -1374,6 +1381,21 @@ public actor SweepEngine {
         }
         manifest.status = conflict ? .needsAttention : (manifest.entries.contains { $0.state == .purged } ? .partiallyRestored : (rollback ? .rolledBack : .restored))
         try persist(manifest, in: batch); return manifest
+    }
+    private static func recoverySnapshot(path: String, original: Candidate, allowSocketsInObjectDir: Bool = true) throws -> FileSnapshot {
+        let allowInternalLinks = original.category == .application || [SupportApplicationNameRule.name, ContainerDataRule.name, ApplicationScriptsRule.name, ApplicationGroupRule.name, DownloadCacheRule.builderName, AIStorageRule.name].contains(original.rule)
+        let purpose: SnapshotPurpose = original.category == .application
+            ? .application
+            : ([SupportDomainRule.name, SupportApplicationNameRule.name, DeviceBackupRule.name, ContainerDataRule.name, ApplicationScriptsRule.name, ApplicationGroupRule.name, TrashEntryRule.name, MailDownloadRule.name, AIStorageRule.name].contains(original.rule) ? .managedData : .ordinary)
+        let allowSockets = allowSocketsInObjectDir && [SupportDomainRule.name, SupportApplicationNameRule.name].contains(original.rule)
+        return try SafeFilesystem.snapshot(
+            path,
+            allowInternalLinks: allowInternalLinks,
+            purpose: purpose,
+            allowInternalHardLinks: CacheArchive.supports(original.rule),
+            allowApplicationHardLinks: original.category == .application,
+            allowSockets: allowSockets
+        )
     }
     private func applicationAgentDeclaration(_ item:Candidate,storedPath:String?=nil)throws->StaleUserAgentRule.Declaration {
         if item.rule == StaleUserAgentRule.name{return try StaleUserAgentRule.inspect(item.path,home:policy.home,storedPath:storedPath)}

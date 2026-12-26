@@ -1756,6 +1756,32 @@ struct Scanner: Sendable {
                             evidence: [signature, .init(kind: .validatedRule, detail: "Apple 精确应用域资料约定；签名、唯一安装、所有者及完整目录已核对，需要主动选择用户数据", verified: reason == nil)],
                             reason: reason, applicationPath: app.path)
         }
+        let appInfo = app.path.isEmpty ? [:] : ((try? AppInspector.metadata(app.path, component: false).0) ?? [:])
+        let usesDedicatedBrowserSupport = identifier == "org.mozilla.firefox" || identifier == "com.google.Chrome" || appInfo["CrProductDirName"] != nil
+        if !usesDedicatedBrowserSupport {
+            for namedSupport in SupportApplicationNameRule.candidatePaths(home: policy.home, appPath: app.path, appName: app.name, identifier: identifier) {
+                guard namedSupport != support else { continue }
+                try builder.scoped(root: namedSupport) { scope in
+                    guard try SafeFilesystem.presence(namedSupport) else { return }
+                    var reason: String? = trusted ? nil : "缺少唯一已验证的应用主体，不能授权同名资料目录"
+                    if reason == nil {
+                        do {
+                            try ChromiumCacheRule.verifyNoRuntimeOverlap(identifier: identifier, inventory: inventory)
+                            try SupportApplicationNameRule.verifyOwner(application: app.path, identifier: identifier, path: namedSupport, home: policy.home, inventory: inventory)
+                            try SupportApplicationNameRule.verify(path: namedSupport, home: policy.home, identifier: identifier)
+                        }
+                        catch is CancellationError { throw CancellationError() }
+                        catch {
+                            reason = error.localizedDescription
+                            switch error { case SweepError.incomplete, SweepError.filesystem: scope.issues.append(namedSupport + "：" + error.localizedDescription); default: break }
+                        }
+                    }
+                    try scope.add(namedSupport, category: .userData, bundleID: identifier, rule: SupportApplicationNameRule.name,
+                                    evidence: [signature, .init(kind: .validatedRule, detail: "精确应用名称支持目录；签名、唯一安装、独占名称、所有者及完整目录已核对，需要主动选择用户数据", verified: reason == nil)],
+                                    reason: reason, applicationPath: app.path)
+                }
+            }
+        }
         let container=policy.home + "/Library/Containers/" + identifier
         try builder.scoped(root:container){scope in
             guard try SafeFilesystem.presence(container) else{return}
@@ -2231,7 +2257,7 @@ struct Scanner: Sendable {
                 if let precomputedSnapshot, precomputedSnapshot.path == path {
                     snapshot = precomputedSnapshot
                 } else {
-                    do { snapshot = try SafeFilesystem.snapshot(path, allowInternalLinks: category == .application || [ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,DownloadCacheRule.builderName,AIStorageRule.name,ExtendedToolCacheRule.name,AICacheRule.name,GeneralUserCacheRule.name,ElectronAppCacheRule.name,ChatMediaCacheRule.name].contains(rule), purpose: category == .application ? .application : ([DeviceBackupRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name,ExtendedToolCacheRule.name,AICacheRule.name,GeneralUserCacheRule.name,ElectronAppCacheRule.name,ChatMediaCacheRule.name].contains(rule) ? .managedData : .ordinary), allowInternalHardLinks: CacheArchive.supports(rule) || [ExtendedToolCacheRule.name,AICacheRule.name,GeneralUserCacheRule.name,ElectronAppCacheRule.name,ChatMediaCacheRule.name].contains(rule), allowApplicationHardLinks: category == .application) }
+                    do { snapshot = try SafeFilesystem.snapshot(path, allowInternalLinks: category == .application || [SupportApplicationNameRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,DownloadCacheRule.builderName,AIStorageRule.name,ExtendedToolCacheRule.name,AICacheRule.name,GeneralUserCacheRule.name,ElectronAppCacheRule.name,ChatMediaCacheRule.name].contains(rule), purpose: category == .application ? .application : ([SupportDomainRule.name,SupportApplicationNameRule.name,DeviceBackupRule.name,ContainerDataRule.name,ApplicationScriptsRule.name,ApplicationGroupRule.name,TrashEntryRule.name,MailDownloadRule.name,AIStorageRule.name,ExtendedToolCacheRule.name,AICacheRule.name,GeneralUserCacheRule.name,ElectronAppCacheRule.name,ChatMediaCacheRule.name].contains(rule) ? .managedData : .ordinary), allowInternalHardLinks: CacheArchive.supports(rule) || [ExtendedToolCacheRule.name,AICacheRule.name,GeneralUserCacheRule.name,ElectronAppCacheRule.name,ChatMediaCacheRule.name].contains(rule), allowApplicationHardLinks: category == .application, allowSockets: [SupportDomainRule.name, SupportApplicationNameRule.name].contains(rule)) }
                     catch is CancellationError { throw CancellationError() }
                     catch SweepError.denied(let reason) { retention = reason }
                     catch { retention = "文件身份未确认：" + error.localizedDescription; issues.append(path + "：" + error.localizedDescription) }

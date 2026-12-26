@@ -36,10 +36,10 @@ struct AppSweepCommand {
             print(try NativePreferenceExport.encodedDomain(args[1]))
         #endif
         case "--version", "version":
-            print("App Sweep 3.5.0")
+            print("App Sweep 3.6.0")
         case "help", "--help", "-h":
             print("""
-            App Sweep 3.5.0 — 原生 macOS 安全清理、空间分析与维护套件（Human GUI + 100% Agent CLI）
+            App Sweep 3.6.0 — 原生 macOS 安全清理、空间分析与维护套件（Human GUI + 100% Agent CLI）
 
             智能体检与垃圾清理（默认 --dry-run 只读预览，支持 --json 结构化输出）：
               smart-care [--dry-run | --yes] [--trash] [--json]          一键全面体检 / 执行推荐清理与维护
@@ -235,13 +235,24 @@ struct AppSweepCommand {
                 print("已卸载应用孤儿残留预览（共 \(groups.count) 组 · \(humanBytes(total))）：\n")
                 for g in groups.prefix(30) {
                     print("  \(humanBytes(g.totalBytes).padding(toLength: 10, withPad: " ", startingAt: 0))  \(g.displayName) (\(g.bundleIdentifier)) · \(g.items.count) 处")
+                    for item in g.items where item.requiresAdmin {
+                        let cmd = item.suggestedCommand.map { " → \($0)" } ?? ""
+                        print("              [需管理员] \(item.locationTitle)：\(item.path)\(cmd)")
+                    }
                 }
-                print("\n提示：追加 --yes 清理全部孤儿残留。")
+                print("\n提示：追加 --yes 清理全部用户可写孤儿残留。")
                 return
             }
-            let res = try await manager.removeLeftoverPaths(groups.flatMap { $0.items.map(\.path) }, disposition: args.contains("--trash") ? .moveToTrash : .directDelete)
+            let allItems = groups.flatMap(\.items)
+            let removablePaths = allItems.filter { !$0.requiresAdmin }.map(\.path)
+            let adminItems = allItems.filter(\.requiresAdmin)
+            let res = try await manager.removeLeftoverPaths(removablePaths, disposition: args.contains("--trash") ? .moveToTrash : .directDelete)
             if jsonMode { try emit(res); return }
             print("✓ 孤儿残留已清理 \(res.removedItems.count) 项，释放 \(humanBytes(res.freedBytes))")
+            for item in adminItems {
+                let cmd = item.suggestedCommand.map { " → \($0)" } ?? ""
+                print("  ℹ [需管理员] \(item.locationTitle)：\(item.path)\(cmd)")
+            }
 
         case "reset":
             guard let path = option("--app", in: args) else { throw SweepError.invalid("缺少 --app PATH") }

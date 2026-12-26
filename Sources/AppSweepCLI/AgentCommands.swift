@@ -75,6 +75,14 @@ struct CLIStopAppResult: Codable {
     let cancelledByUser: Bool
 }
 
+struct CLIUninstallAdvisory: Codable {
+    let kind: String
+    let title: String
+    let path: String
+    let detail: String
+    let suggestedCommand: String?
+}
+
 struct CLIUninstallResult: Codable {
     let applicationPath: String
     let bundleIdentifier: String
@@ -85,6 +93,7 @@ struct CLIUninstallResult: Codable {
     let sweptLeftoverCount: Int
     let sweptLeftoverBytes: Int64
     let issue: String?
+    let advisories: [CLIUninstallAdvisory]?
 }
 
 struct CLIPrivacyCleanResult: Codable {
@@ -259,7 +268,10 @@ extension AppSweepCommand {
             let includeData = !args.contains("--keep-user-data")
             let dryRun = args.contains("--dry-run") || !args.contains("--yes")
             let appID = (NSDictionary(contentsOfFile: path + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String) ?? ""
-            let crashPaths = ApplicationManagementService.crashReporterPlistPaths(forApplicationAt: path, home: FileManager.default.homeDirectoryForCurrentUser.path)
+            let userHome = FileManager.default.homeDirectoryForCurrentUser.path
+            let crashPaths = ApplicationManagementService.crashReporterPlistPaths(forApplicationAt: path, home: userHome)
+            let preCapturedSymlinks = CLISymlinkInspector.symlinks(forApplicationAt: path, home: userHome)
+            let preCapturedReceipts = InstallerReceiptInspector.receipts(forApplicationAt: path, cliSymlinks: preCapturedSymlinks)
             if !dryRun {
                 if args.contains("--stop-processes"), !appID.isEmpty {
                     _ = try await ActivityInspector.terminateProcesses(for: appID, applicationPath: path, force: true)
@@ -296,6 +308,11 @@ extension AppSweepCommand {
                 }
                 if !procs.isEmpty { print("  ⚠ 运行中进程：\(procs.count) 个（执行时可追加 --stop-processes）") }
                 if !helpers.isEmpty { print("  ⚠ 系统组件：\(helpers.map(\.label).joined(separator: "、"))（执行时可追加 --remove-helpers）") }
+                for ref in report.candidates where ref.rule == "uninstall-related-reference-v1" && ref.category == .protected {
+                    if let reason = ref.retentionReason {
+                        print("  ℹ \(ref.displayName ?? ref.path)：\(reason)")
+                    }
+                }
                 print("\n提示：默认彻底卸载（含用户数据与独占残留）；追加 --yes [--keep-user-data] [--stop-processes] [--remove-helpers] 执行卸载。")
                 return true
             }
@@ -311,12 +328,14 @@ extension AppSweepCommand {
             var sweptCount = 0
             var sweptBytes: Int64 = 0
             var leftoverIssue: String?
+            var advisories: [CLIUninstallAdvisory] = []
             if exec.status == .isolated, !appID.isEmpty {
                 let mgmt = ApplicationManagementService()
                 let disp: CleanupDisposition = args.contains("--direct") ? .directDelete : .moveToTrash
                 do {
                     let extra = try await mgmt.removeLeftoversForUninstalledApp(
                         bundleIdentifier: appID,
+                        applicationPath: path,
                         includeUserData: includeData,
                         crashReporterPaths: crashPaths,
                         disposition: disp
@@ -326,6 +345,64 @@ extension AppSweepCommand {
                     leftoverIssue = extra.issue
                 } catch {
                     leftoverIssue = "部分独占残留未能同步清理：" + error.localizedDescription
+                }
+                var remainingRootLinks = preCapturedSymlinks.filter { !$0.isUserWritable }
+                var remainingReceipts = preCapturedReceipts
+                if args.contains("--remove-helpers"), (!remainingRootLinks.isEmpty || remainingReceipts.contains(where: \.isExclusiveToApplication)) {
+                    do {
+                        let privRes = try await InstalledPrivilegedHelperInspector.removePrivilegedRemnants(
+                            symlinks: remainingRootLinks,
+                            receipts: remainingReceipts.filter(\.isExclusiveToApplication)
+                        )
+                        if !privRes.cancelledByUser {
+                            let removedSet = Set(privRes.removedSymlinkPaths)
+                            let forgottenSet = Set(privRes.forgottenReceiptIDs)
+                            remainingRootLinks.removeAll { removedSet.contains($0.path) }
+                            remainingReceipts.removeAll { forgottenSet.contains($0.packageIdentifier) }
+                            sweptCount += removedSet.count + forgottenSet.count
+                        } else {
+                            advisories.append(.init(
+                                kind: "admin-cancelled",
+                                title: "管理员权限清理已取消",
+                                path: path,
+                                detail: "已取消管理员授权，系统级软链接或安装包收据仍保留，可按下方建议命令手动清理。",
+                                suggestedCommand: nil
+                            ))
+                        }
+                    } catch {
+                        leftoverIssue = [leftoverIssue, "系统级残留未能移除：" + error.localizedDescription].compactMap { $0 }.joined(separator: "；")
+                    }
+                }
+                for link in remainingRootLinks {
+                    advisories.append(.init(
+                        kind: "cli-symlink",
+                        title: "失效 CLI 软链接（需管理员）",
+                        path: link.path,
+                        detail: "指向已卸载应用 \(link.targetPath)，所在目录需要管理员权限",
+                        suggestedCommand: link.suggestedCommand
+                    ))
+                }
+                for receipt in remainingReceipts {
+                    let exclusivity = receipt.isExclusiveToApplication ? "仅包含此应用" : "含其他共享组件，建议手动核对"
+                    advisories.append(.init(
+                        kind: "pkg-receipt",
+                        title: "安装包收据 · \(receipt.packageIdentifier)",
+                        path: receipt.plistPath,
+                        detail: "macOS Installer 收据（\(exclusivity)）",
+                        suggestedCommand: receipt.suggestedCommand
+                    ))
+                }
+                for ref in report.candidates where ref.rule == "uninstall-related-reference-v1" && ref.category == .protected {
+                    let alreadyAdded = advisories.contains { $0.path == ref.path }
+                    if !alreadyAdded, let reason = ref.retentionReason {
+                        advisories.append(.init(
+                            kind: "related-reference",
+                            title: ref.displayName ?? ref.path,
+                            path: ref.path,
+                            detail: reason,
+                            suggestedCommand: nil
+                        ))
+                    }
                 }
             }
             let finalIssue = [exec.issue, leftoverIssue].compactMap { $0 }.joined(separator: "；")
@@ -338,11 +415,16 @@ extension AppSweepCommand {
                 isolatedItemCount: plan.items.count,
                 sweptLeftoverCount: sweptCount,
                 sweptLeftoverBytes: sweptBytes,
-                issue: finalIssue.isEmpty ? nil : finalIssue
+                issue: finalIssue.isEmpty ? nil : finalIssue,
+                advisories: advisories.isEmpty ? nil : advisories
             )
             if jsonMode { try emit(out); return true }
             print("✓ 卸载完成（\(out.status)）：已移入恢复区 \(out.isolatedItemCount) 项（\(humanBytes(out.isolatedBytes))），同步清理子组件/独占残留 \(out.sweptLeftoverCount) 项（\(humanBytes(out.sweptLeftoverBytes))）")
             if let issue = out.issue { print("  ⚠ \(issue)") }
+            for advisory in advisories {
+                let cmd = advisory.suggestedCommand.map { "  → \($0)" } ?? ""
+                print("  ℹ \(advisory.title)：\(advisory.detail)\(cmd)")
+            }
             if let bid = out.recoveryBatchID { print("  恢复批次 ID：\(bid.uuidString)") }
             return true
 

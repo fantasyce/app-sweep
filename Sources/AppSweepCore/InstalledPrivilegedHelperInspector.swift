@@ -124,6 +124,45 @@ public enum InstalledPrivilegedHelperInspector {
         #endif
     }
 
+    /// Removes validated root-owned CLI symlinks and forgets exclusive Installer receipts
+    /// in a single native macOS administrator prompt.
+    public static func removePrivilegedRemnants(
+        symlinks: [MatchedCLISymlink],
+        receipts: [MatchedInstallerReceipt]
+    ) async throws -> (removedSymlinkPaths: [String], forgottenReceiptIDs: [String], cancelledByUser: Bool) {
+        let symlinkCommands = try CLISymlinkInspector.privilegedRemovalCommands(for: symlinks)
+        let exclusiveReceipts = receipts.filter(\.isExclusiveToApplication)
+        let receiptCommands = try InstallerReceiptInspector.privilegedForgetCommands(for: exclusiveReceipts)
+        let allCommands = symlinkCommands + receiptCommands
+        guard !allCommands.isEmpty else {
+            return ([], [], false)
+        }
+        #if os(macOS)
+        let shellScript = allCommands.joined(separator: "; ")
+        let escaped = shellScript
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let appleScript = "do shell script \"\(escaped)\" with administrator privileges"
+        let (status, text) = try runInteractiveOsascript(appleScript)
+        if status != 0 {
+            let lower = text.lowercased()
+            if lower.contains("user canceled") || lower.contains("-128") {
+                return ([], [], true)
+            }
+            let detail = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw SweepError.denied("管理员授权未能完成系统残留清理" + (detail.isEmpty ? "" : "：" + detail))
+        }
+        let fm = FileManager.default
+        let removedLinks = symlinks.map(\.path).filter { !fm.fileExists(atPath: $0) && ((try? fm.destinationOfSymbolicLink(atPath: $0)) == nil) }
+        let forgotten = exclusiveReceipts.map(\.packageIdentifier).filter { id in
+            !fm.fileExists(atPath: "/private/var/db/receipts/\(id).plist")
+        }
+        return (removedLinks, forgotten, false)
+        #else
+        throw SweepError.denied("当前平台不支持管理员授权移除系统残留")
+        #endif
+    }
+
     #if os(macOS)
     /// Executes an interactive AppleScript via `Foundation.Process` so macOS Touch ID / Admin Password
     /// prompts are not rejected by `BoundedProcess`'s 30-second background-probe timeout cap.

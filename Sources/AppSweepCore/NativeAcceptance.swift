@@ -35,7 +35,7 @@ enum NativeAcceptance {
     // and runtime occupancy checks remain enforced on every execution.
     private static let arm = PlatformStamp(major: 27, minor: 0, patch: 1, build: "26A434", architecture: "arm64")
     private static let intel = PlatformStamp(major: 13, minor: 7, patch: 8, build: "22H730", architecture: "x86_64")
-    private static let common: Set<String> = [ChosenApplicationRule.name, ChosenApplicationRule.largeName, SelectedApplicationRule.name, SupportDomainRule.name, CacheDomainRule.name, LegacyCrashRule.name, "signed-application-v1", "cfpreferences-exact-domain-v1", "ips-third-party-30d-v1"]
+    private static let common: Set<String> = [ChosenApplicationRule.name, ChosenApplicationRule.largeName, SelectedApplicationRule.name, SupportDomainRule.name, SupportApplicationNameRule.name, CacheDomainRule.name, LegacyCrashRule.name, "signed-application-v1", "cfpreferences-exact-domain-v1", "ips-third-party-30d-v1"]
     static let platforms: [PlatformStamp] = [arm, intel]
     static let allUserRules: Set<String> = common.union([
         FirefoxRule.name, FirefoxFormatRule.name, CacheRule.name, ApplicationLogRule.name, XcodeRule.name,

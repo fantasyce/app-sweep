@@ -1,4 +1,5 @@
 #if os(macOS)
+import Security
 import XCTest
 @testable import AppSweepCore
 @testable import AppSweepApp
@@ -469,6 +470,130 @@ final class ApplicationLeftoverScannerTests: XCTestCase {
         XCTAssertTrue(SweepStore.defaultIncludeUserData(for: .uninstall))
         XCTAssertFalse(SweepStore.defaultIncludeUserData(for: .junk))
         XCTAssertFalse(SweepStore.defaultIncludeUserData(for: .recovery))
+    }
+
+    func testOrphanScannerDetectsCorroboratedAppNameSupportDirAndKeychainReferences() async throws {
+        let f = try NativeAcceptanceTests.NativeFixture(); defer { try? f.clean() }
+        let fm = FileManager.default
+        let supportDir = f.home + "/Library/Application Support/PetLink"
+        let prefsDir = f.home + "/Library/Preferences"
+        try fm.createDirectory(atPath: supportDir + "/Identity/default", withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDir)
+        try fm.createDirectory(atPath: prefsDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x4B, count: 195).write(to: URL(fileURLWithPath: supportDir + "/Identity/default/session"))
+        try Data("pref".utf8).write(to: URL(fileURLWithPath: prefsDir + "/com.fantasyce.petlink.avatar.plist"))
+
+        let uncorroborated = f.home + "/Library/Application Support/AddressBook"
+        try fm.createDirectory(atPath: uncorroborated, withIntermediateDirectories: true)
+
+        let service = ApplicationManagementService(policy: SafetyPolicy(home: f.home, acceptedPlatform: true))
+        let groups = try await service.scanOrphanLeftovers(installedApps: [])
+        let group = try XCTUnwrap(groups.first { $0.bundleIdentifier == "com.fantasyce.petlink" })
+        XCTAssertTrue(group.items.contains { $0.path == supportDir })
+        XCTAssertFalse(groups.flatMap(\.items).contains { $0.path == uncorroborated })
+
+        let kcRefs = UninstallRelatedReferences.keychainReferences(
+            identifier: "com.fantasyce.petlink",
+            home: f.home,
+            itemsProvider: { [[kSecAttrService as String: "com.fantasyce.petlink.avatar.default"]] }
+        )
+        XCTAssertEqual(kcRefs.count, 1)
+        XCTAssertEqual(kcRefs[0].category, .protected)
+    }
+
+    func testRecentDocumentsSFLMatchingCLISymlinksAndInstallerReceipts() async throws {
+        let f = try NativeAcceptanceTests.NativeFixture(); defer { try? f.clean() }
+        let fm = FileManager.default
+
+        // 1. Case-insensitive ApplicationRecentDocuments/*.sfl4 matching + family merge
+        let recentDir = ApplicationManagementService.recentDocumentsDirectory(home: f.home)
+        let prefsDir = f.home + "/Library/Preferences"
+        try fm.createDirectory(atPath: recentDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: prefsDir, withIntermediateDirectories: true)
+        let mixedPref = prefsDir + "/com.example.MixedCase.plist"
+        let lowerSFL = recentDir + "/com.example.mixedcase.sfl4"
+        let appleSFL = recentDir + "/com.apple.preview.sfl4"
+        let selfSFL = recentDir + "/org.appsweep.app.sfl4"
+        for p in [mixedPref, lowerSFL, appleSFL, selfSFL] {
+            try Data("data".utf8).write(to: URL(fileURLWithPath: p))
+        }
+
+        // 2. CLI symlinks (user-writable vs read-only dir)
+        let writableBin = f.home + "/writable-bin"
+        let readonlyBin = f.home + "/readonly-bin"
+        try fm.createDirectory(atPath: writableBin, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: readonlyBin, withIntermediateDirectories: true)
+        let missingApp = f.home + "/Applications/MissingCLIApp.app"
+        let writableLink = writableBin + "/demo-cli"
+        let readonlyLink = readonlyBin + "/demo-cli-ro"
+        let liveLink = writableBin + "/live-tool"
+        try fm.createSymbolicLink(atPath: writableLink, withDestinationPath: missingApp + "/Contents/MacOS/demo-cli")
+        try fm.createSymbolicLink(atPath: readonlyLink, withDestinationPath: missingApp + "/Contents/MacOS/demo-cli")
+        try fm.createSymbolicLink(atPath: liveLink, withDestinationPath: "/usr/bin/env")
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readonlyBin)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readonlyBin) }
+
+        let service = ApplicationManagementService(policy: SafetyPolicy(home: f.home, acceptedPlatform: true))
+        let groups = try await service.scanOrphanLeftovers(installedApps: [], cliBinDirectories: [writableBin, readonlyBin])
+        let mergedGroup = try XCTUnwrap(groups.first { $0.bundleIdentifier.lowercased() == "com.example.mixedcase" })
+        XCTAssertEqual(Set(mergedGroup.items.map(\.path)), Set([mixedPref, lowerSFL]))
+        let allPaths = Set(groups.flatMap { $0.items.map(\.path) })
+        XCTAssertFalse(allPaths.contains(appleSFL))
+        XCTAssertFalse(allPaths.contains(selfSFL))
+        XCTAssertTrue(allPaths.contains(writableLink))
+        XCTAssertTrue(allPaths.contains(readonlyLink))
+        XCTAssertFalse(allPaths.contains(liveLink))
+
+        let roItem = try XCTUnwrap(groups.flatMap(\.items).first { $0.path == readonlyLink })
+        XCTAssertTrue(roItem.requiresAdmin)
+        XCTAssertEqual(roItem.suggestedCommand, "sudo rm -f '\(readonlyLink)'")
+
+        // Clean user-writable leftovers (.sfl4 + writable CLI symlink)
+        let removed = try await service.removeLeftoverPaths([lowerSFL, writableLink], disposition: .directDelete, cliBinDirectories: [writableBin, readonlyBin])
+        XCTAssertEqual(removed.removedItems.count, 2)
+        XCTAssertFalse(fm.fileExists(atPath: lowerSFL))
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: writableLink))
+        XCTAssertTrue(fm.fileExists(atPath: appleSFL))
+        XCTAssertTrue(fm.fileExists(atPath: selfSFL))
+
+        // Privileged command safety guard
+        XCTAssertThrowsError(try CLISymlinkInspector.privilegedRemovalCommands(for: [
+            MatchedCLISymlink(path: "/tmp/evil;rm -rf /", targetPath: missingApp, applicationPath: missingApp, isUserWritable: false, isDangling: true)
+        ]))
+
+        // 3. Installer .pkg receipts with real /usr/bin/mkbom
+        let receiptsDir = f.home + "/receipts"
+        let stageExclusive = f.home + "/bom-exclusive"
+        let stageShared = f.home + "/bom-shared"
+        try fm.createDirectory(atPath: receiptsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: stageExclusive + "/Applications/MissingPkgApp.app/Contents", withIntermediateDirectories: true)
+        try Data("info".utf8).write(to: URL(fileURLWithPath: stageExclusive + "/Applications/MissingPkgApp.app/Contents/Info.plist"))
+        try fm.createDirectory(atPath: stageShared + "/Applications/MissingSharedApp.app/Contents", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: stageShared + "/Library/Audio/Plug-Ins", withIntermediateDirectories: true)
+        try Data("info".utf8).write(to: URL(fileURLWithPath: stageShared + "/Applications/MissingSharedApp.app/Contents/Info.plist"))
+        try Data("drv".utf8).write(to: URL(fileURLWithPath: stageShared + "/Library/Audio/Plug-Ins/Driver.driver"))
+
+        _ = try BoundedProcess.run("/usr/bin/mkbom", arguments: [stageExclusive, receiptsDir + "/com.example.pkgexclusive.bom"], timeout: 10)
+        _ = try BoundedProcess.run("/usr/bin/mkbom", arguments: [stageShared, receiptsDir + "/com.example.pkgshared.bom"], timeout: 10)
+        let exclusivePlist: [String: Any] = ["PackageIdentifier": "com.example.pkgexclusive", "PackageVersion": "1.0.0", "InstallPrefixPath": "/"]
+        let sharedPlist: [String: Any] = ["PackageIdentifier": "com.example.pkgshared", "PackageVersion": "1.0.0", "InstallPrefixPath": "/"]
+        try PropertyListSerialization.data(fromPropertyList: exclusivePlist, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: receiptsDir + "/com.example.pkgexclusive.plist"))
+        try PropertyListSerialization.data(fromPropertyList: sharedPlist, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: receiptsDir + "/com.example.pkgshared.plist"))
+
+        let matchedEx = InstallerReceiptInspector.receipts(forApplicationAt: "/Applications/MissingPkgApp.app", receiptsDirectory: receiptsDir)
+        XCTAssertEqual(matchedEx.count, 1)
+        XCTAssertTrue(matchedEx[0].isExclusiveToApplication)
+        XCTAssertEqual(try InstallerReceiptInspector.privilegedForgetCommands(for: matchedEx), ["/usr/sbin/pkgutil --forget 'com.example.pkgexclusive'"])
+
+        let matchedShared = InstallerReceiptInspector.receipts(forApplicationAt: "/Applications/MissingSharedApp.app", receiptsDirectory: receiptsDir)
+        XCTAssertEqual(matchedShared.count, 1)
+        XCTAssertFalse(matchedShared[0].isExclusiveToApplication)
+        XCTAssertThrowsError(try InstallerReceiptInspector.privilegedForgetCommands(for: matchedShared))
+
+        let orphans = InstallerReceiptInspector.orphanedApplicationReceipts(receiptsDirectory: receiptsDir, home: f.home)
+        XCTAssertEqual(orphans.map(\.packageIdentifier), ["com.example.pkgexclusive"])
     }
 }
 #endif

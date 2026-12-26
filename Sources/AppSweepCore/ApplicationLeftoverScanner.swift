@@ -49,9 +49,45 @@ public struct OrphanLeftoverItem: Identifiable, Sendable, Hashable, Codable {
     public let path: String
     public let locationTitle: String
     public let bytes: Int64
+    public let requiresAdmin: Bool
+    public let suggestedCommand: String?
+
+    public init(
+        id: UUID,
+        path: String,
+        locationTitle: String,
+        bytes: Int64,
+        requiresAdmin: Bool = false,
+        suggestedCommand: String? = nil
+    ) {
+        self.id = id
+        self.path = path
+        self.locationTitle = locationTitle
+        self.bytes = bytes
+        self.requiresAdmin = requiresAdmin
+        self.suggestedCommand = suggestedCommand
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, path, locationTitle, bytes, requiresAdmin, suggestedCommand
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        path = try c.decode(String.self, forKey: .path)
+        locationTitle = try c.decode(String.self, forKey: .locationTitle)
+        bytes = try c.decode(Int64.self, forKey: .bytes)
+        requiresAdmin = try c.decodeIfPresent(Bool.self, forKey: .requiresAdmin) ?? false
+        suggestedCommand = try c.decodeIfPresent(String.self, forKey: .suggestedCommand)
+    }
 
     public var isUserDataLocation: Bool {
+        if requiresAdmin { return false }
         if path.contains("/Library/Application Support/CrashReporter/") { return false }
+        if path.contains("/Library/Application Support/com.apple.sharedfilelist/") { return false }
+        if path.hasPrefix("/usr/local/bin/") || path.hasPrefix("/opt/homebrew/bin/") || path.contains("/.local/bin/") { return false }
+        if path.hasPrefix("/private/var/db/receipts/") { return false }
         return path.contains("/Library/Application Support/")
             || path.contains("/Library/Preferences/")
             || path.contains("/Library/Containers/")
@@ -134,8 +170,29 @@ public actor ApplicationManagementService {
         return results.sorted { $0.bytes > $1.bytes }
     }
 
+    static func recentDocumentsDirectory(home: String) -> String {
+        home + "/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments"
+    }
+
+    static func extractRecentDocumentsBundleID(from filename: String) -> String? {
+        guard let dot = filename.lastIndex(of: ".") else { return nil }
+        let ext = String(filename[filename.index(after: dot)...]).lowercased()
+        guard ext.range(of: #"^sfl[0-9]*$"#, options: .regularExpression) != nil else { return nil }
+        let stem = String(filename[..<dot])
+        let lowerStem = stem.lowercased()
+        guard !lowerStem.hasPrefix("com.apple."),
+              !lowerStem.contains("appsweep"),
+              !lowerStem.contains("app-sweep"),
+              looksLikeThirdPartyBundleID(lowerStem) else { return nil }
+        return stem
+    }
+
     /// Scans ~/Library for orphaned reverse-DNS app folders whose owner app is no longer installed.
-    public func scanOrphanLeftovers(installedApps: [ApplicationIdentity]? = nil) async throws -> [OrphanLeftoverGroup] {
+    public func scanOrphanLeftovers(
+        installedApps: [ApplicationIdentity]? = nil,
+        cliBinDirectories: [String]? = nil,
+        receiptsDirectory: String? = nil
+    ) async throws -> [OrphanLeftoverGroup] {
         let apps: [ApplicationIdentity]
         if let installedApps {
             apps = installedApps
@@ -301,6 +358,157 @@ public actor ApplicationManagementService {
             }
         }
 
+        // Scan ApplicationRecentDocuments/*.sfl* with case-insensitive bundle ID matching
+        let recentDocsDir = Self.recentDocumentsDirectory(home: home)
+        if let listedRecents = FastDirectoryReader.list(recentDocsDir), listedRecents.device == homeDev {
+            for entry in listedRecents.entries where entry.entry.device == homeDev && entry.entry.is_link == 0 && entry.entry.is_dir == 0 && entry.entry.owner == as_current_uid() {
+                try Task.checkCancellation()
+                guard let rawID = Self.extractRecentDocumentsBundleID(from: entry.name) else { continue }
+                let lowerID = rawID.lowercased()
+                if isKnownInstalled(lowerID) { continue }
+                let fullPath = recentDocsDir + "/" + entry.name
+                guard seenPaths.insert(fullPath).inserted else { continue }
+                let bytes = DiskTreeScanner.quickPhysicalSize(path: fullPath, rootDevice: homeDev)
+                grouped[rawID, default: []].append(OrphanLeftoverItem(
+                    id: UUID(),
+                    path: fullPath,
+                    locationTitle: "最近文档记录",
+                    bytes: bytes
+                ))
+            }
+        }
+
+        // Corroborate non-reverse-DNS ~/Library/Application Support/<AppName> folders using:
+        // 1) existing reverse-DNS orphan groups in `grouped`
+        // 2) uninstalled .app records in App Sweep's Recovery Vault
+        // 3) orphaned CrashReporter <AppName>_<UUID>.plist records
+        let installedFolderKeys: Set<String> = Set(topLevelApps.flatMap { app -> [String] in
+            var keys = [app.name.lowercased()]
+            if !app.path.isEmpty {
+                keys.append(URL(fileURLWithPath: app.path).deletingPathExtension().lastPathComponent.lowercased())
+                if app.path.hasSuffix(".app") {
+                    keys.append(contentsOf: SupportApplicationNameRule.candidateFolderNames(
+                        appPath: app.path,
+                        appName: app.name,
+                        identifier: app.bundleIdentifier
+                    ).map { $0.lowercased() })
+                }
+            }
+            if !app.bundleIdentifier.isEmpty {
+                keys.append(app.bundleIdentifier.lowercased())
+                if let last = app.bundleIdentifier.split(separator: ".").last {
+                    keys.append(String(last).lowercased())
+                }
+            }
+            return keys
+        }.flatMap { [$0, $0.replacingOccurrences(of: " ", with: "")] })
+
+        let vaultUninstalled = Self.uninstalledAppNamesFromRecoveryVault(home: home)
+        var stemToVaultBundleID: [String: String] = [:]
+        for (appName, bundleID) in vaultUninstalled {
+            let lower = appName.lowercased()
+            if stemToVaultBundleID[lower] == nil { stemToVaultBundleID[lower] = bundleID }
+        }
+
+        var corroboratedNames: [String: String] = [:] // normalized lowercase name -> canonical ownerID
+        func recordCorroborated(_ name: String, ownerID: String) {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !SupportApplicationNameRule.isProtectedOrGenericName(trimmed) else { return }
+            let lower = trimmed.lowercased()
+            let compact = lower.replacingOccurrences(of: " ", with: "")
+            guard !installedFolderKeys.contains(lower), !installedFolderKeys.contains(compact) else { return }
+            if corroboratedNames[lower] == nil { corroboratedNames[lower] = ownerID }
+            if compact.count >= 4, corroboratedNames[compact] == nil { corroboratedNames[compact] = ownerID }
+        }
+        for groupID in grouped.keys.sorted() {
+            let display = Self.friendlyDisplayName(for: groupID)
+            recordCorroborated(display, ownerID: groupID)
+            if let last = groupID.split(separator: ".").last.map(String.init),
+               last.count >= 3,
+               !Self.isGenericOrGeneratedSegment(last) {
+                recordCorroborated(last, ownerID: groupID)
+            }
+        }
+        for (appName, bundleID) in vaultUninstalled {
+            guard !isKnownInstalled(bundleID.lowercased()) else { continue }
+            recordCorroborated(appName, ownerID: bundleID)
+        }
+        let crashDir = home + "/Library/Application Support/CrashReporter"
+        if let listedCrash = FastDirectoryReader.list(crashDir), listedCrash.device == homeDev {
+            for entry in listedCrash.entries where entry.entry.device == homeDev && entry.entry.is_link == 0 && entry.name.hasSuffix(".plist") {
+                let base = String(entry.name.dropLast(".plist".count))
+                guard let sep = base.lastIndex(of: "_"),
+                      UUID(uuidString: String(base[base.index(after: sep)...])) != nil else { continue }
+                let stem = String(base[..<sep])
+                guard stem.count >= 4, !Self.isGenericOrGeneratedSegment(stem) else { continue }
+                recordCorroborated(stem, ownerID: "app-name." + stem.lowercased())
+            }
+        }
+        let supportRoot = home + "/Library/Application Support"
+        if let listedSupport = FastDirectoryReader.list(supportRoot), listedSupport.device == homeDev {
+            for entry in listedSupport.entries where entry.entry.device == homeDev && entry.entry.is_link == 0 && entry.entry.is_dir != 0 {
+                try Task.checkCancellation()
+                let name = entry.name
+                let lower = name.lowercased()
+                let compact = lower.replacingOccurrences(of: " ", with: "")
+                guard !SupportApplicationNameRule.isProtectedOrGenericName(name),
+                      !installedFolderKeys.contains(lower),
+                      !installedFolderKeys.contains(compact),
+                      let ownerID = corroboratedNames[lower] ?? corroboratedNames[compact],
+                      SupportApplicationNameRule.isEligibleFolderName(name, identifier: ownerID),
+                      !isKnownInstalled(ownerID.lowercased()) else { continue }
+                let fullPath = supportRoot + "/" + name
+                guard policy.protectedDenial(fullPath) == nil,
+                      seenPaths.insert(fullPath).inserted else { continue }
+                let bytes = DiskTreeScanner.quickPhysicalSize(path: fullPath, rootDevice: homeDev)
+                grouped[ownerID, default: []].append(OrphanLeftoverItem(
+                    id: UUID(),
+                    path: fullPath,
+                    locationTitle: "应用支持数据",
+                    bytes: bytes
+                ))
+            }
+        }
+
+        // Dangling CLI symlinks pointing into missing .app bundles
+        for link in CLISymlinkInspector.danglingApplicationSymlinks(home: home, binDirectories: cliBinDirectories) {
+            try Task.checkCancellation()
+            guard seenPaths.insert(link.path).inserted else { continue }
+            let appStem = URL(fileURLWithPath: link.applicationPath).deletingPathExtension().lastPathComponent
+            let ownerID = stemToVaultBundleID[appStem.lowercased()] ?? ("cli-symlink." + appStem.lowercased())
+            grouped[ownerID, default: []].append(OrphanLeftoverItem(
+                id: UUID(),
+                path: link.path,
+                locationTitle: "失效 CLI 软链接",
+                bytes: 0,
+                requiresAdmin: !link.isUserWritable,
+                suggestedCommand: link.isUserWritable ? nil : link.suggestedCommand
+            ))
+        }
+
+        // Orphaned exclusive installer .pkg receipts whose .app bundle is absent
+        let effectiveReceiptsDir = receiptsDirectory ?? ((try? SystemIdentity.home()) == home ? "/private/var/db/receipts" : nil)
+        if let effectiveReceiptsDir {
+            for receipt in InstallerReceiptInspector.orphanedApplicationReceipts(receiptsDirectory: effectiveReceiptsDir, home: home) {
+                try Task.checkCancellation()
+                guard seenPaths.insert(receipt.plistPath).inserted else { continue }
+                let appStem = URL(fileURLWithPath: receipt.applicationPath).deletingPathExtension().lastPathComponent
+                let ownerID = stemToVaultBundleID[appStem.lowercased()] ?? receipt.packageIdentifier
+                var bytes: Int64 = 0
+                var st = stat()
+                if lstat(receipt.plistPath, &st) == 0 { bytes += Int64(st.st_size) }
+                if lstat(receipt.bomPath, &st) == 0 { bytes += Int64(st.st_size) }
+                grouped[ownerID, default: []].append(OrphanLeftoverItem(
+                    id: UUID(),
+                    path: receipt.plistPath,
+                    locationTitle: "安装包收据",
+                    bytes: bytes,
+                    requiresAdmin: true,
+                    suggestedCommand: receipt.suggestedCommand
+                ))
+            }
+        }
+
         return Self.mergeOrphanFamilies(grouped, isKnownInstalled: isKnownInstalled)
     }
 
@@ -353,7 +561,9 @@ public actor ApplicationManagementService {
         for (rawID, items) in sorted {
             let parts = rawID.split(separator: ".").map(String.init)
             var canonical: String?
-            if parts.count >= 4 {
+            if let existing = lowerToCanonical[rawID.lowercased()] {
+                canonical = existing
+            } else if parts.count >= 4 {
                 for k in 3..<parts.count {
                     let prefixLower = parts[0..<k].joined(separator: ".").lowercased()
                     if let existing = lowerToCanonical[prefixLower] {
@@ -451,13 +661,20 @@ public actor ApplicationManagementService {
         return matches.sorted()
     }
 
-    public func removeLeftoverPaths(_ paths: [String], disposition: CleanupDisposition = .directDelete) async throws -> DirectCleanupResult {
+    public func removeLeftoverPaths(
+        _ paths: [String],
+        disposition: CleanupDisposition = .directDelete,
+        cliBinDirectories: [String]? = nil
+    ) async throws -> DirectCleanupResult {
         guard policy.executionEnabled else { throw SweepError.denied(policy.limitation ?? "只读模式") }
         let home = policy.home
         let crashReporterParent = home + "/Library/Application Support/CrashReporter"
+        let recentDocsParent = Self.recentDocumentsDirectory(home: home)
+        let allowedBinDirs = cliBinDirectories ?? ((try? SystemIdentity.home()) == home ? CLISymlinkInspector.defaultBinDirectories(home: home) : [home + "/.local/bin"])
         let allowedParents = [
             home + "/Library/Application Support",
             crashReporterParent,
+            recentDocsParent,
             home + "/Library/Caches",
             home + "/Library/Preferences",
             home + "/Library/Containers",
@@ -476,6 +693,23 @@ public actor ApplicationManagementService {
         for path in paths {
             do {
                 let parentPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+                if parentPath == "/private/var/db/receipts" {
+                    throw SweepError.denied("安装包收据需要管理员权限通过 pkgutil --forget 移除")
+                }
+                if allowedBinDirs.contains(parentPath) {
+                    let id = try CLISymlinkInspector.removeUserWritableSymlink(
+                        at: path,
+                        expectedApplicationPath: nil,
+                        home: home,
+                        allowedBinDirectories: allowedBinDirs
+                    )
+                    removed.append(Candidate(
+                        id: UUID(), path: path, category: .cache, bundleIdentifier: nil,
+                        evidence: [.init(kind: .validatedRule, detail: "指向已卸载应用的失效 CLI 软链接", verified: true)],
+                        rule: "orphan-cli-symlink-v1", identity: id, bytes: 0, retentionReason: nil
+                    ))
+                    continue
+                }
                 guard allowedParents.contains(parentPath) else {
                     throw SweepError.denied("残留路径不在允许的 ~/Library 子目录范围内")
                 }
@@ -483,6 +717,11 @@ public actor ApplicationManagementService {
                 let leaf = rawLeaf.lowercased()
                 guard !leaf.hasPrefix("com.apple."), !leaf.contains("appsweep"), !leaf.contains("app-sweep") else {
                     throw SweepError.denied("Apple 或本应用数据始终受保护")
+                }
+                if parentPath == recentDocsParent {
+                    guard Self.extractRecentDocumentsBundleID(from: rawLeaf) != nil else {
+                        throw SweepError.denied("最近文档记录文件名不符合第三方应用 <bundle-id>.sfl* 格式")
+                    }
                 }
                 if parentPath == crashReporterParent {
                     guard leaf.hasSuffix(".plist") else {
@@ -499,6 +738,9 @@ public actor ApplicationManagementService {
                 let id = try parent.identity(URL(fileURLWithPath: path).lastPathComponent)
                 guard !id.isLink, id.owner == as_current_uid() else {
                     throw SweepError.denied("残留项为符号链接或不属于当前用户")
+                }
+                if parentPath == recentDocsParent && id.isDirectory {
+                    throw SweepError.denied("最近文档记录不是普通文件")
                 }
                 let bytes = DiskTreeScanner.quickPhysicalSize(path: path, rootDevice: id.device)
                 let url = URL(fileURLWithPath: path)
@@ -543,7 +785,8 @@ public actor ApplicationManagementService {
         applicationPath: String,
         installedApps: [ApplicationIdentity]? = nil,
         includeUserData: Bool = true,
-        excludingPaths: Set<String> = []
+        excludingPaths: Set<String> = [],
+        cliBinDirectories: [String]? = nil
     ) async throws -> [OrphanLeftoverItem] {
         let target = bundleIdentifier.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty,
@@ -567,9 +810,22 @@ public actor ApplicationManagementService {
             !$0.path.isEmpty && !SafetyPolicy.contains(libraryRoot, $0.path) && $0.bundleIdentifier.lowercased() == target
         }
         if !hasAnotherActiveCopy, let homeDev = try? SafeDirectory(path: policy.home).ownIdentity.device {
+            if includeUserData {
+                for namedPath in SupportApplicationNameRule.candidatePaths(home: policy.home, appPath: applicationPath, appName: nil, identifier: target) {
+                    if !excludingPaths.contains(namedPath),
+                       FileManager.default.fileExists(atPath: namedPath),
+                       (try? SupportApplicationNameRule.verifyOwner(application: applicationPath, identifier: target, path: namedPath, home: policy.home, inventory: remainingApps)) != nil {
+                        let bytes = DiskTreeScanner.quickPhysicalSize(path: namedPath, rootDevice: homeDev)
+                        items.append(OrphanLeftoverItem(id: UUID(), path: namedPath, locationTitle: "应用支持数据", bytes: bytes))
+                    }
+                }
+            }
             for crashPath in Self.crashReporterPlistPaths(forApplicationAt: applicationPath, home: policy.home) {
                 let bytes = DiskTreeScanner.quickPhysicalSize(path: crashPath, rootDevice: homeDev)
                 items.append(OrphanLeftoverItem(id: UUID(), path: crashPath, locationTitle: "崩溃记录", bytes: bytes))
+            }
+            for link in CLISymlinkInspector.symlinks(forApplicationAt: applicationPath, home: policy.home, binDirectories: cliBinDirectories) where link.isUserWritable {
+                items.append(OrphanLeftoverItem(id: UUID(), path: link.path, locationTitle: "失效 CLI 软链接", bytes: 0))
             }
         }
         var seen = Set<String>()
@@ -585,9 +841,11 @@ public actor ApplicationManagementService {
     /// to the just-uninstalled application.
     public func removeLeftoversForUninstalledApp(
         bundleIdentifier: String,
+        applicationPath: String? = nil,
         installedApps: [ApplicationIdentity]? = nil,
         includeUserData: Bool = true,
         crashReporterPaths: [String] = [],
+        cliBinDirectories: [String]? = nil,
         disposition: CleanupDisposition = .moveToTrash
     ) async throws -> DirectCleanupResult {
         let target = bundleIdentifier.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -612,18 +870,64 @@ public actor ApplicationManagementService {
         let hasAnotherActiveCopy = effectiveApps.contains {
             !$0.path.isEmpty && !SafetyPolicy.contains(libraryRoot, $0.path) && $0.bundleIdentifier.lowercased() == target
         }
+        if !hasAnotherActiveCopy, includeUserData, let applicationPath, !applicationPath.isEmpty {
+            let fm = FileManager.default
+            for namedPath in SupportApplicationNameRule.candidatePaths(home: policy.home, appPath: applicationPath, appName: nil, identifier: target) where fm.fileExists(atPath: namedPath) {
+                if (try? SupportApplicationNameRule.verifyOwner(application: applicationPath, identifier: target, path: namedPath, home: policy.home, inventory: effectiveApps)) != nil {
+                    matchedPaths.append(namedPath)
+                }
+            }
+        }
         if !hasAnotherActiveCopy && !crashReporterPaths.isEmpty {
             let fm = FileManager.default
             for crashPath in crashReporterPaths where fm.fileExists(atPath: crashPath) {
                 matchedPaths.append(crashPath)
             }
         }
+        var userWritableSymlinks: [MatchedCLISymlink] = []
+        if !hasAnotherActiveCopy, let applicationPath, !applicationPath.isEmpty {
+            userWritableSymlinks = CLISymlinkInspector.symlinks(
+                forApplicationAt: applicationPath,
+                home: policy.home,
+                binDirectories: cliBinDirectories
+            ).filter(\.isUserWritable)
+        }
         var seen = Set<String>()
         let uniquePaths = matchedPaths.filter { seen.insert($0).inserted }
-        guard !uniquePaths.isEmpty else {
-            return DirectCleanupResult(disposition: disposition, removedItems: [], failedItems: [], freedBytes: 0, issue: nil)
+        var removed: [Candidate] = []
+        var failed: [DirectCleanupFailure] = []
+        var freedBytes: Int64 = 0
+        if !uniquePaths.isEmpty {
+            let res = try await removeLeftoverPaths(uniquePaths, disposition: disposition, cliBinDirectories: cliBinDirectories)
+            removed.append(contentsOf: res.removedItems)
+            failed.append(contentsOf: res.failedItems)
+            freedBytes += res.freedBytes
         }
-        return try await removeLeftoverPaths(uniquePaths, disposition: disposition)
+        let allowedBinDirs = cliBinDirectories ?? ((try? SystemIdentity.home()) == policy.home ? CLISymlinkInspector.defaultBinDirectories(home: policy.home) : [policy.home + "/.local/bin"])
+        for link in userWritableSymlinks where !seen.contains(link.path) {
+            do {
+                let id = try CLISymlinkInspector.removeUserWritableSymlink(
+                    at: link.path,
+                    expectedApplicationPath: applicationPath,
+                    home: policy.home,
+                    allowedBinDirectories: allowedBinDirs
+                )
+                removed.append(Candidate(
+                    id: UUID(), path: link.path, category: .cache, bundleIdentifier: nil,
+                    evidence: [.init(kind: .validatedRule, detail: "指向已卸载应用的 CLI 软链接", verified: true)],
+                    rule: "orphan-cli-symlink-v1", identity: id, bytes: 0, retentionReason: nil
+                ))
+            } catch {
+                failed.append(DirectCleanupFailure(id: UUID(), path: link.path, reason: error.localizedDescription))
+            }
+        }
+        return DirectCleanupResult(
+            disposition: disposition,
+            removedItems: removed,
+            failedItems: failed,
+            freedBytes: freedBytes,
+            issue: failed.isEmpty ? nil : "有 \(failed.count) 项残留未能清理"
+        )
     }
 
     /// Resets a third-party application to its initial state by clearing its caches, preferences,
@@ -669,6 +973,34 @@ public actor ApplicationManagementService {
     }
 
     // MARK: - Helpers
+
+    private static func uninstalledAppNamesFromRecoveryVault(home: String) -> [(name: String, bundleIdentifier: String)] {
+        let vaultPath = home + "/Library/Application Support/App Sweep/Recovery"
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: vaultPath) else { return [] }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        var result: [(String, String)] = []
+        for name in names.sorted().prefix(200) where UUID(uuidString: name) != nil {
+            let manifestPath = vaultPath + "/" + name + "/manifest.json"
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+                  let manifest = try? decoder.decode(RecoveryManifest.self, from: data),
+                  manifest.status == .isolated || manifest.status == .purged else { continue }
+            for entry in manifest.entries where entry.original.category == .application {
+                guard let id = entry.original.bundleIdentifier, !id.isEmpty,
+                      entry.state == .moved || entry.state == .purged else { continue }
+                let stem = URL(fileURLWithPath: entry.original.path).deletingPathExtension().lastPathComponent
+                if !stem.isEmpty { result.append((stem, id)) }
+                if entry.state == .moved {
+                    let storedApp = vaultPath + "/" + name + "/objects/" + entry.id.uuidString
+                    if FileManager.default.fileExists(atPath: storedApp) {
+                        for candidateName in SupportApplicationNameRule.candidateFolderNames(appPath: storedApp, appName: nil, identifier: id) {
+                            result.append((candidateName, id))
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
 
     static func extractOrphanBundleID(
         from entryName: String,

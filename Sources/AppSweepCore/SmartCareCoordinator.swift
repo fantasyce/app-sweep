@@ -156,7 +156,9 @@ public actor SmartCareCoordinator {
         }
 
         if includeOrphanLeftovers {
-            let paths = report.orphanLeftovers.flatMap { $0.items.map(\.path) }
+            let allItems = report.orphanLeftovers.flatMap(\.items)
+            let paths = allItems.filter { !$0.requiresAdmin }.map(\.path)
+            let adminCount = allItems.filter(\.requiresAdmin).count
             if !paths.isEmpty {
                 do {
                     let res = try await appManager.removeLeftoverPaths(paths, disposition: disposition)
@@ -166,6 +168,9 @@ public actor SmartCareCoordinator {
                 } catch {
                     issues.append("孤儿残留清理：" + error.localizedDescription)
                 }
+            }
+            if adminCount > 0 {
+                issues.append("另有 \(adminCount) 项系统级残留需管理员权限（可执行 `app-sweep leftovers --dry-run` 查看建议命令）")
             }
         }
 

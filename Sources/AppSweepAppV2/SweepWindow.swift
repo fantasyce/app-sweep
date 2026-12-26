@@ -66,7 +66,7 @@ struct SweepWindow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         Text("App Sweep").font(SketchFont.body(15.5, weight: .semibold)).foregroundColor(palette.ink)
-                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.5.0"))
+                        Text("v" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.6.0"))
                             .font(SketchFont.mono(10))
                             .foregroundColor(palette.secondary)
                     }
@@ -494,7 +494,7 @@ struct SweepWindow: View {
                         .font(SketchFont.body(12.5, weight: .medium)).foregroundColor(palette.secondary)
                     Spacer()
                     Button("全选全部残留") {
-                        selectedLeftoverPaths = Set(store.orphanLeftovers.flatMap { $0.items.map(\.path) })
+                        selectedLeftoverPaths = Set(store.orphanLeftovers.flatMap(\.items).filter { !$0.requiresAdmin }.map(\.path))
                     }.buttonStyle(StudioGhostButton())
                     Button("取消选择") { selectedLeftoverPaths.removeAll() }.buttonStyle(StudioGhostButton())
                 }
@@ -509,15 +509,20 @@ struct SweepWindow: View {
                                     Text(byteText(group.totalBytes)).font(SketchFont.mono(12.5, weight: .semibold)).foregroundColor(palette.accent)
                                 }
                                 ForEach(group.items) { item in
-                                    HStack(spacing: 8) {
-                                        Toggle("", isOn: Binding(
-                                            get: { selectedLeftoverPaths.contains(item.path) },
-                                            set: { if $0 { selectedLeftoverPaths.insert(item.path) } else { selectedLeftoverPaths.remove(item.path) } }
-                                        )).toggleStyle(SketchCheckbox()).labelsHidden()
-                                        StudioBadge(text: item.locationTitle, tone: .accent)
-                                        Text(item.path).font(SketchFont.mono(11)).foregroundColor(palette.ink).lineLimit(1).truncationMode(.middle)
-                                        Spacer()
-                                        Text(byteText(item.bytes)).font(SketchFont.mono(11)).foregroundColor(palette.secondary)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 8) {
+                                            Toggle("", isOn: Binding(
+                                                get: { !item.requiresAdmin && selectedLeftoverPaths.contains(item.path) },
+                                                set: { if !item.requiresAdmin { if $0 { selectedLeftoverPaths.insert(item.path) } else { selectedLeftoverPaths.remove(item.path) } } }
+                                            )).toggleStyle(SketchCheckbox()).labelsHidden().disabled(item.requiresAdmin)
+                                            StudioBadge(text: item.requiresAdmin ? "\(item.locationTitle) · 需管理员" : item.locationTitle, tone: item.requiresAdmin ? .warning : .accent)
+                                            Text(item.path).font(SketchFont.mono(11)).foregroundColor(palette.ink).lineLimit(1).truncationMode(.middle)
+                                            Spacer()
+                                            Text(byteText(item.bytes)).font(SketchFont.mono(11)).foregroundColor(palette.secondary)
+                                        }
+                                        if let cmd = item.suggestedCommand, item.requiresAdmin {
+                                            Text(cmd).font(SketchFont.mono(10.5)).foregroundColor(palette.secondary).textSelection(.enabled).padding(.leading, 28)
+                                        }
                                     }
                                 }
                             }

@@ -99,6 +99,7 @@ int as_apply_private_node_metadata_with_flags(int fd, const ASIdentity *expected
 int as_link_private_regular(int source, const char *name, int target, const char *new_name, const ASIdentity *expected);
 int as_write_recovered_regular(int directory, const char *name, const void *data, size_t count, const ASIdentity *metadata, uint32_t group, const void *attributes, size_t attribute_count);
 int as_remove_verified(int directory, const char *name, const ASIdentity *expected, const ASVerifiedEntry *contents, size_t count);
+int as_remove_verified_with_sockets(int directory, const char *name, const ASIdentity *expected, const ASVerifiedEntry *contents, size_t count);
 int as_remove_verified_contained_links(int directory, const char *name, const ASIdentity *expected, const ASVerifiedEntry *contents, size_t count);
 int as_remove_verified_application_links(int directory, const char *name, const ASIdentity *expected, const ASVerifiedEntry *contents, size_t count);
 uint64_t as_available_bytes(int directory);
